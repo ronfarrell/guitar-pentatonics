@@ -6,6 +6,7 @@ type ApiSong = {
   youtube_url: string;
   video_title: string | null;
   key: string;
+  outdated?: boolean;
 };
 
 export type SavedSong = {
@@ -14,6 +15,8 @@ export type SavedSong = {
   youtubeUrl: string;
   key: string;
   createdAt?: string;
+  /** Its chords come from an older, less accurate detector. */
+  outdated: boolean;
 };
 
 
@@ -41,6 +44,7 @@ export const savedSongsService = {
       title: song.video_title ?? "Untitled",
       youtubeUrl: song.youtube_url,
       key: song.key,
+      outdated: song.outdated ?? false,
     }));
   },
 
@@ -52,6 +56,17 @@ export const savedSongsService = {
     if (!res.ok) {
       throw new Error(`Failed to delete song: ${res.status}`);
     }
+  },
+
+  /** Redo the chords of every outdated song; returns the job doing it. */
+  async refreshChords(): Promise<{ job_id: string }> {
+    const res = await authedFetch(`${API_BASE_URL}/songs/refresh`, { method: "POST" });
+
+    if (!res.ok) {
+      throw new Error(`Failed to start refresh: ${res.status}`);
+    }
+
+    return res.json();
   },
 
   async reanalyze(id: string): Promise<{ job_id: string; youtube_url: string }> {

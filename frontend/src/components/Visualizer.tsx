@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { ReactNode } from "react";
 import { activateAnalyser, resumeAudio } from "../services/audioGraph";
-import { noteIndex } from "../theory/notes";
+import { parseChord } from "../theory/chords";
 import {
   DEFAULT_VIZ_SETTINGS,
   VISUALIZER_MODES,
@@ -84,10 +84,10 @@ const hsl = (h: number, s: number, l: number, a = 1) =>
  * jumping at every change. Minor chords sit cooler and darker.
  */
 function chordColor(chord: string | null): { hue: number; minor: boolean } {
-  const root = chord?.match(/^[A-G](#|b)?/)?.[0];
-  if (!root) return { hue: 264, minor: false };
-  const fifths = (noteIndex(root) * 7) % 12;
-  return { hue: fifths * 30, minor: /m(?!aj)/i.test(chord ?? "") };
+  const parsed = parseChord(chord);
+  if (!parsed) return { hue: 264, minor: false };
+  const fifths = (parsed.rootIdx * 7) % 12;
+  return { hue: fifths * 30, minor: parsed.minor };
 }
 
 /** Interpolate hues the short way around the wheel. */

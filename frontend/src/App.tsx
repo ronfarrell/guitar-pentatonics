@@ -7,6 +7,7 @@ import VideoPlayer from "./components/VideoPlayer";
 import ChordSidebar from "./components/ChordSidebar";
 import FretModeToggle from "./components/FretModeToggle";
 import type { FretMode } from "./components/FretModeToggle";
+import TabStrip from "./components/TabStrip";
 import SavedSongs from "./components/SavedSongs";
 import type { SavedSong } from "./services/savedSongsService";
 import MediaBar from "./components/MediaBar";
@@ -23,11 +24,14 @@ import type { NoteName } from "./theory/notes";
 import type { ScaleType } from "./theory/scales";
 import { ROOT_NOTES, NOTE_NAMES, noteIndex } from "./theory/notes";
 import { SCALE_TYPES, TRIAD_TYPES } from "./theory/scales";
+import { parseChord, rootOf, simplifyChords } from "./theory/chords";
 
 import { useChordAnalysis } from "./hooks/useChordAnalysis";
 import { useChordTracker } from "./hooks/useChordTracker";
 import { useSavedSongs } from "./hooks/useSavedSongs";
 import { useMediaControls } from "./hooks/useMediaControls";
+import { useGuitarNotes } from "./hooks/useGuitarNotes";
+import { useTabPlayer } from "./hooks/useTabPlayer";
 import { useStemPlayer } from "./hooks/useStemPlayer";
 import { usePlaylistStore } from "./hooks/usePlaylistStore";
 import { usePlaybackQueue } from "./hooks/usePlaybackQueue";
@@ -35,18 +39,15 @@ import { isTriadType, matchScaleToKeyQuality } from "./theory/scales";
 import { suggestScales, detectProgression } from "./theory/analysis";
 import { PROGRESSIONS, CUSTOM_PROGRESSION_ID, getChordRoot, isMinorQuality, type ProgressionChord } from "./theory/progressions";
 import ProgressionPanel from "./components/ProgressionPanel";
-import { loadFretboardColors } from "./components/FretboardColorSettings";
-import type { FretboardColors } from "./components/FretboardColorSettings";
+import { loadFretboardColors } from "./theme/fretboardColors";
+import type { FretboardColors } from "./theme/fretboardColors";
 import { loadPlaybackSession, savePlaybackSession } from "./services/sessionStore";
 import type { PlaybackSession } from "./services/sessionStore";
 import SettingsPage from "./components/SettingsPage";
+import CircleOfFifthsPage from "./components/CircleOfFifthsPage";
 import { loadThemeSettings, saveThemeSettings, applyThemeSettings } from "./theme/themeSettings";
 import type { ThemeSettings } from "./theme/themeSettings";
 import { mediaUrl, type ApiUser } from "./services/api";
-
-function extractRoot(chord: string | null): NoteName | null {
-  return chord?.match(/^[A-G](#|b)?/)?.[0] as NoteName | null;
-}
 
 const VIZ_STORAGE_KEY = "visualizer";
 
@@ -88,6 +89,7 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
 
   const [themeSettings, setThemeSettings] = useState<ThemeSettings>(loadThemeSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [circleOpen, setCircleOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const [chordOpen, setChordOpen] = useState(false);
 
@@ -98,9 +100,23 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
   const [fretboardColors, setFretboardColors] = useState<FretboardColors>(loadFretboardColors);
   const [visualizer, setVisualizer] = useState(loadVisualizerPref);
 
-  const { savedSongs, deleteSong, startReanalyze, clearReanalyzingId, reanalyzingId, refresh } = useSavedSongs();
+  const { savedSongs, deleteSong, startReanalyze, clearReanalyzingId, reanalyzingId, refresh, refreshStatus, refreshChords } = useSavedSongs();
 
-  const { analysisData, loadedUrl, loading, error, analyze, loadCached, analyzeWithJobId } = useChordAnalysis(refresh);
+  const { analysisData: fullAnalysis, loadedUrl, loading, progress, error, analyze, loadCached, analyzeWithJobId, reload } =
+    useChordAnalysis(refresh);
+
+  const [simpleChords, setSimpleChords] = useState(() => localStorage.getItem("simple-chords") === "1");
+  const toggleSimpleChords = () => {
+    localStorage.setItem("simple-chords", simpleChords ? "0" : "1");
+    setSimpleChords(!simpleChords);
+  };
+  const analysisData = useMemo(
+    () =>
+      fullAnalysis && simpleChords
+        ? { ...fullAnalysis, chords: simplifyChords(fullAnalysis.chords) }
+        : fullAnalysis,
+    [fullAnalysis, simpleChords],
+  );
 
   const { videoRef, prevChord, currentChord, nextChord, progressToNext } =
     useChordTracker(analysisData);
@@ -116,7 +132,12 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
     loadedUrl,
     analysisData?.instrumental_path ?? null,
     analysisData?.stems ?? null,
+    analysisData?.stems_outdated ?? false,
   );
+
+  // Finding the notes may have split the song into stems: pick those up too
+  const guitarNotes = useGuitarNotes(loadedUrl, reload);
+  const tabPlayer = useTabPlayer(guitarNotes.tab, videoRef, mediaControls);
 
   const playlistStore = usePlaylistStore();
 
@@ -207,9 +228,12 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
     return () => observer.disconnect();
   }, [videoSrc]);
 
-  const liveRoot = extractRoot(currentChord);
+  const liveChord = useMemo(
+    () => (fretMode === "live" ? parseChord(currentChord) : null),
+    [fretMode, currentChord],
+  );
 
-  const songRoot = extractRoot(analysisData?.key ?? null);
+  const songRoot = rootOf(analysisData?.key ?? null);
   const songIsMinor = /minor/i.test(analysisData?.key ?? "");
 
   const suggestedScales = useMemo(
@@ -235,16 +259,15 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
   }, [progressionId, selectedChordIdx, customChords]);
 
   const fretRoot: NoteName = useMemo(() => {
-    if (fretMode === "live" && liveRoot) return liveRoot;
+    if (liveChord) return liveChord.root;
     if (selectedProgressionChord)
       return getChordRoot(baseRoot, selectedProgressionChord) as NoteName;
     return baseRoot;
-  }, [fretMode, liveRoot, selectedProgressionChord, baseRoot]);
+  }, [liveChord, selectedProgressionChord, baseRoot]);
 
   const fretScaleType: ScaleType = useMemo(() => {
-    if (fretMode === "live") {
-      const isMinor = !!currentChord?.match(/m(?!aj)/i);
-      return isMinor
+    if (liveChord) {
+      return liveChord.minor
         ? isTriadType(scaleType) ? "Minor Triad" : "Minor Pentatonic"
         : scaleType;
     }
@@ -255,15 +278,16 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
     if (fretMode === "song" && songRoot)
       return matchScaleToKeyQuality(scaleType, songIsMinor);
     return scaleType;
-  }, [fretMode, currentChord, selectedProgressionChord, scaleType, songRoot, songIsMinor]);
+  }, [fretMode, liveChord, selectedProgressionChord, scaleType, songRoot, songIsMinor]);
 
   const chordNotes = useMemo(() => {
     if (!showTriads) return undefined;
+    if (liveChord) return liveChord.notes;
     const isMinor = fretScaleType.toLowerCase().includes("minor");
     const intervals = isMinor ? [0, 3, 7] : [0, 4, 7];
     const rootIdx = noteIndex(fretRoot);
     return intervals.map((i) => NOTE_NAMES[(rootIdx + i) % 12]);
-  }, [showTriads, fretRoot, fretScaleType]);
+  }, [showTriads, liveChord, fretRoot, fretScaleType]);
 
   useEffect(() => {
     applyThemeSettings(themeSettings);
@@ -300,6 +324,22 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
     return () => window.removeEventListener("keydown", onKey);
   }, [fretMode, progressionId, progressionLen]);
 
+  // Space plays and pauses, unless something focused has its own use for it
+  const { togglePlay } = tabPlayer.practicing ? tabPlayer : mediaControls;
+  useEffect(() => {
+    if (!videoSrc) return;
+    function onKey(e: KeyboardEvent) {
+      if (e.code !== "Space" || e.repeat || e.defaultPrevented) return;
+      const el = e.target as HTMLElement;
+      if (el.isContentEditable) return;
+      if (el instanceof HTMLInputElement ? el.type !== "range" : el.closest("textarea, select, button, a")) return;
+      e.preventDefault();
+      togglePlay();
+    }
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  });
+
   // Rendered at the page root, and again inside the visualizer when it's
   // fullscreen and you ask for the full bar — fullscreen only paints the
   // fullscreen element's own subtree, so the page-level one isn't reachable
@@ -310,6 +350,7 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
       videoSrc={videoSrc}
       title={analysisData?.video_title}
       videoKey={analysisData?.key}
+      bpm={analysisData?.bpm}
       stemPlayer={stemPlayer}
       queue={playback}
       {...mediaControls}
@@ -320,17 +361,31 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
     <>
       <main className={`app-shell${videoSrc ? " has-media-bar" : ""}`}>
         <header className="app-header">
-          <button
-            className="tv-mode-btn"
-            onClick={onEnterTv}
-            title="Turn this screen into a TV player that phones can control"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-              <rect x="2" y="5" width="20" height="13" rx="2" />
-              <path d="M8 21h8M12 18v3" />
-            </svg>
-            TV mode
-          </button>
+          <div className="header-actions">
+            <button
+              className="tv-mode-btn"
+              onClick={() => setCircleOpen(true)}
+              title="Explore keys, key signatures, and diatonic chords"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <circle cx="12" cy="12" r="9" />
+                <circle cx="12" cy="12" r="4" />
+                <path d="M12 3v5M12 16v5M3 12h5M16 12h5" />
+              </svg>
+              Circle of fifths
+            </button>
+            <button
+              className="tv-mode-btn"
+              onClick={onEnterTv}
+              title="Turn this screen into a TV player that phones can control"
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+                <rect x="2" y="5" width="20" height="13" rx="2" />
+                <path d="M8 21h8M12 18v3" />
+              </svg>
+              TV mode
+            </button>
+          </div>
           <h1 className="app-title">Pentatonic Guitar Explorer</h1>
           <p className="app-subtitle">
             Visualize scales, analyze solos, and map fretboard patterns instantly
@@ -385,9 +440,11 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
               playback.stopContext();
               setYoutubeUrl(result.youtube_url);
               setMenuOpen(false);
-              analyzeWithJobId(result.job_id, result.youtube_url, clearReanalyzingId);
+              analyzeWithJobId(result.job_id, result.youtube_url, () => clearReanalyzingId(song.id));
             }}
             reanalyzingId={reanalyzingId}
+            refreshStatus={refreshStatus}
+            onRefreshChords={() => refreshChords(reload)}
           />
         </div>
 
@@ -400,7 +457,7 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
             {chordOpen ? "✕" : "♩"}
           </button>
 
-          <ChordSidebar chords={analysisData?.chords ?? []} currentTime={mediaControls.currentTime} seek={mediaControls.seek} />
+          <ChordSidebar chords={analysisData?.chords ?? []} currentTime={mediaControls.currentTime} seek={mediaControls.seek} simple={simpleChords} onToggleSimple={toggleSimpleChords} />
         </div>
 
         {/* Backdrop — only for saved songs drawer */}
@@ -415,6 +472,8 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
             setYoutubeUrl={setYoutubeUrl}
             onAnalyze={(url) => analyze(url)}
             loading={loading}
+            progress={progress}
+            error={error}
           />
         </div>
 
@@ -510,6 +569,22 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
                 {showTriads ? "On" : "Off"}
               </button>
             </div>
+
+            <div className="control-group">
+              <label>Solo notes <span className="stem-beta-tag">Beta</span></label>
+              <button
+                className={`toggle-btn${guitarNotes.status === "on" ? " toggle-btn--on" : ""}`}
+                onClick={guitarNotes.toggle}
+                disabled={!videoSrc}
+                title={
+                  videoSrc
+                    ? "Show which notes the guitar plays, and where to play them"
+                    : "Load a song first"
+                }
+              >
+                {guitarNotes.status === "on" ? "On" : guitarNotes.status === "loading" ? "Cancel" : "Off"}
+              </button>
+            </div>
           </div>
         </div>
 
@@ -538,6 +613,12 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
         {/* Fretboard */}
         <div className="main-grid">
           <div className="fretboard-area">
+            {guitarNotes.status !== "off" && (
+              <TabStrip
+                {...guitarNotes}
+                player={tabPlayer}
+              />
+            )}
             <Fretboard
               root={fretRoot}
               scaleType={fretScaleType}
@@ -548,6 +629,8 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
               chordNotes={chordNotes}
               colors={fretboardColors}
               onColorsChange={setFretboardColors}
+              strokes={guitarNotes.tab ? tabPlayer.strokes : null}
+              getTime={tabPlayer.getTime}
             />
           </div>
         </div>
@@ -598,7 +681,6 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
           />
         </div>
 
-        {error && <div className="error">{error}</div>}
       </main>
 
       <MiniPlayer
@@ -622,6 +704,27 @@ function App({ user, onUserChange, onLogout, onEnterTv }: AppProps) {
           <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z"/>
         </svg>
       </button>
+
+      {circleOpen && (
+        <CircleOfFifthsPage
+          root={baseRoot}
+          isMinor={
+            fretMode === "song" && songRoot
+              ? songIsMinor
+              : scaleType.toLowerCase().includes("minor")
+          }
+          songKey={analysisData?.key ?? null}
+          onApply={(key, mode) => {
+            // The key picker is locked to the song in song mode, so switch
+            // out of it or the choice wouldn't show.
+            if (fretMode === "song") setFretMode("manual");
+            setRoot(key);
+            setScaleType((s) => matchScaleToKeyQuality(s, mode === "minor"));
+            setCircleOpen(false);
+          }}
+          onClose={() => setCircleOpen(false)}
+        />
+      )}
 
       {settingsOpen && (
         <SettingsPage

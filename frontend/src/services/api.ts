@@ -46,10 +46,14 @@ export type HealthResponse = {
 export type AnalysisDemoResponse = {
   key: string;
   chords: Array<{ start: number; end: number; chord: string }>;
+  /** Null when the song has no steady beat. */
+  bpm?: number | null;
   audio_path?: string;
   video_path?: string;
   instrumental_path?: string;
   stems?: Record<string, string>;
+  /** The stems were made by an older, lower-quality separation. */
+  stems_outdated?: boolean;
   video_title?: string;
 };
 
@@ -141,6 +145,46 @@ export type StemsStartResponse = {
   stems?: Record<string, string>;
 };
 
+/** Beta: one guitar note, and where to play it. */
+/** What the last automatic tidy-up put where. */
+export type TidyRun = {
+  id: number;
+  playlists: {
+    id: number;
+    name: string;
+    created: boolean;
+    songs: { id: number; title: string }[];
+  }[];
+};
+
+export type GuitarNote = {
+  start: number;
+  end: number;
+  midi: number;
+  /** 0 = high E, matching the fretboard's rows. */
+  string: number;
+  fret: number;
+  /** Reached from another note on the same string without picking again. */
+  link?: 'hammer' | 'pull' | 'slide';
+  from?: { start: number; midi: number; fret: number };
+  /** A bent string: [time, semitones above the fret] points. */
+  bend?: [number, number][];
+  vibrato?: boolean;
+};
+
+export type GuitarTab = {
+  /** By start time; notes struck together share it. */
+  notes: GuitarNote[];
+  /** Times each bar starts, and each beat. Empty without a steady beat. */
+  bars: number[];
+  beats: number[];
+};
+
+export type NotesStartResponse = {
+  status: 'completed' | 'processing';
+  job_id?: string;
+} & Partial<GuitarTab>;
+
 // API error handling
 export class APIError extends Error {
   status: number;
@@ -166,7 +210,7 @@ export function apiErrorMessage(err: unknown): string {
         return 'Username must be 3–32 characters: letters, numbers, . _ -';
       if (field === 'password' || field === 'new_password')
         return 'Password must be at least 6 characters.';
-      return detail[0].msg ?? 'Invalid input.';
+      return detail[0].msg?.replace(/^Value error, /, '') ?? 'Invalid input.';
     }
   } catch {
     // not JSON
@@ -277,13 +321,18 @@ export const api = {
         method: 'POST',
         body: JSON.stringify({ youtube_url: youtubeUrl }),
       }),
-    startStems: (youtubeUrl: string) =>
+    startStems: (youtubeUrl: string, refresh = false) =>
       fetchAPI<StemsStartResponse>('/analysis/stems/start', {
         method: 'POST',
-        body: JSON.stringify({ youtube_url: youtubeUrl }),
+        body: JSON.stringify({ youtube_url: youtubeUrl, refresh }),
       }),
     startGuitarSplit: (youtubeUrl: string) =>
       fetchAPI<StemsStartResponse>('/analysis/guitar-split/start', {
+        method: 'POST',
+        body: JSON.stringify({ youtube_url: youtubeUrl }),
+      }),
+    startNotes: (youtubeUrl: string) =>
+      fetchAPI<NotesStartResponse>('/analysis/notes/start', {
         method: 'POST',
         body: JSON.stringify({ youtube_url: youtubeUrl }),
       }),
@@ -309,6 +358,14 @@ export const api = {
       }>('/rooms/network'),
   },
   playlists: {
+    /** Starts sorting loose songs; the job's last message is the run's id, or empty. */
+    tidy: () => fetchAPI<{ job_id: string }>('/playlists/tidy', { method: 'POST' }),
+    lastTidy: () => fetchAPI<TidyRun | null>('/playlists/tidy'),
+    undoTidy: (runId: number) =>
+      fetchAPI<{ status: string }>('/playlists/tidy/undo', {
+        method: 'POST',
+        body: JSON.stringify({ run_id: runId }),
+      }),
     list: () => fetchAPI<{ playlists: ApiPlaylist[] }>('/playlists'),
     create: (name: string) =>
       fetchAPI<ApiPlaylist>('/playlists', {

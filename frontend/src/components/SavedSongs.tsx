@@ -1,6 +1,7 @@
 import { useState, useRef, memo } from "react";
 import type { SavedSong } from "../services/savedSongsService";
 import type { Playlist, PlaylistStore } from "../hooks/usePlaylistStore";
+import PlaylistTidy from "./PlaylistTidy";
 
 export type { SavedSong };
 
@@ -95,6 +96,8 @@ type Props = {
   onEnqueueSong?: (songId: string) => void;
   onEnqueuePlaylist?: (playlist: Playlist) => void;
   reanalyzingId?: string | null;
+  refreshStatus?: string | null;
+  onRefreshChords?: () => void;
   nowPlayingPlaylistId?: string | null;
   nowPlayingSongId?: string | null;
 };
@@ -111,6 +114,8 @@ function SavedSongs({
   onEnqueueSong,
   onEnqueuePlaylist,
   reanalyzingId,
+  refreshStatus,
+  onRefreshChords,
   nowPlayingPlaylistId,
   nowPlayingSongId,
 }: Props) {
@@ -132,10 +137,13 @@ function SavedSongs({
     removeSong,
     removeSongEverywhere,
     cleanupSong,
+    refresh,
   } = store;
 
   const playlistSongIds = new Set(playlists.flatMap((p) => p.songIds));
   const ungroupedSongs = songs.filter((s) => !playlistSongIds.has(s.id));
+
+  const outdatedCount = songs.filter((s) => s.outdated).length;
 
   const isSearching = query.trim() !== "";
   const searchResults = isSearching
@@ -147,7 +155,7 @@ function SavedSongs({
   function toggleExpanded(id: string) {
     setExpanded((prev) => {
       const next = new Set(prev);
-      next.has(id) ? next.delete(id) : next.add(id);
+      if (!next.delete(id)) next.add(id);
       return next;
     });
   }
@@ -246,6 +254,17 @@ function SavedSongs({
           className="saved-songs-input"
         />
         {error && <div className="playlist-error">{error}</div>}
+        {!loading && <PlaylistTidy looseCount={ungroupedSongs.length} onChanged={refresh} />}
+        {(refreshStatus || outdatedCount > 0) && (
+          <button
+            className="refresh-chords-btn"
+            onClick={onRefreshChords}
+            disabled={!!refreshStatus}
+            title="Chord detection has improved since these songs were analyzed. Takes a few seconds per song."
+          >
+            {refreshStatus ?? `✨ Improve chords for ${outdatedCount} song${outdatedCount === 1 ? "" : "s"}`}
+          </button>
+        )}
       </div>
 
       {isSearching ? (

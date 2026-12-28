@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import type { RefObject } from "react";
 import { loadVolume, saveVolume } from "../services/sessionStore";
 
+export const SONG_SPEEDS = [0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 1, 1.1, 1.25];
+
 export type MediaControls = {
   playing: boolean;
   currentTime: number;
@@ -14,6 +16,9 @@ export type MediaControls = {
   seek: (t: number) => void;
   setVolumeLevel: (v: number) => void;
   toggleRepeat: () => void;
+  /** Playback speed, 1 = normal. Pitch is preserved. */
+  speed: number;
+  setSpeed: (speed: number) => void;
   formatTime: (s: number) => string;
 };
 
@@ -29,6 +34,8 @@ export function useMediaControls(
   const [volume, setVolume] = useState(loadVolume);
   const [repeat, setRepeat] = useState(false);
   const repeatRef = useRef(false);
+  const [speed, setSpeedState] = useState(1);
+  const speedRef = useRef(1);
   const volumeRef = useRef(volume);
 
   useEffect(() => {
@@ -36,6 +43,9 @@ export function useMediaControls(
     if (!video || !videoSrc) return;
 
     video.volume = volumeRef.current;
+    // Loading a source resets playbackRate to defaultPlaybackRate
+    video.defaultPlaybackRate = speedRef.current;
+    video.playbackRate = speedRef.current;
     setPlaying(!video.paused);
     setCurrentTime(video.currentTime);
     if (video.readyState >= 1) setDuration(video.duration);
@@ -78,7 +88,8 @@ export function useMediaControls(
   function togglePlay() {
     const v = videoRef.current;
     if (!v) return;
-    v.paused ? v.play() : v.pause();
+    if (v.paused) void v.play();
+    else v.pause();
   }
 
   function stop() {
@@ -107,6 +118,15 @@ export function useMediaControls(
     setRepeat(next);
   }
 
+  function setSpeed(next: number) {
+    speedRef.current = next;
+    setSpeedState(next);
+    const v = videoRef.current;
+    if (!v) return;
+    v.defaultPlaybackRate = next;
+    v.playbackRate = next;
+  }
+
   function setVolumeLevel(level: number) {
     volumeRef.current = level;
     saveVolume(level);
@@ -127,5 +147,5 @@ export function useMediaControls(
     return `${m}:${sec.toString().padStart(2, "0")}`;
   }
 
-  return { playing, currentTime, duration, volume, repeat, togglePlay, stop, restart, seek, setVolumeLevel, toggleRepeat, formatTime };
+  return { playing, currentTime, duration, volume, repeat, togglePlay, stop, restart, seek, setVolumeLevel, toggleRepeat, speed, setSpeed, formatTime };
 }

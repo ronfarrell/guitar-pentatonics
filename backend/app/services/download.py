@@ -138,7 +138,7 @@ async def download_youtube_audio(
                 logger.info(f"[DOWNLOAD] Cache hit: {cached_files[0]}")
                 metadata = json.loads(metadata_path.read_text()) if metadata_path.exists() else {}
                 if progress_tracker:
-                    progress_tracker.update("downloading", 100, "Using cached audio")
+                    progress_tracker.update("downloading", 30, "Using cached audio")
                 return str(cached_files[0]), metadata
 
             if progress_tracker:
@@ -195,8 +195,6 @@ async def download_youtube_audio(
                 logger.warning(f"[YT-DLP STDERR]\n{proc.stderr}")
 
             if proc.returncode != 0:
-                if progress_tracker:
-                    progress_tracker.error(f"Download failed: {proc.stderr}")
                 raise ValueError(f"yt-dlp failed: {proc.stderr}")
 
             # -----------------------------
@@ -216,20 +214,16 @@ async def download_youtube_audio(
                 metadata_path.write_text(json.dumps(metadata))
 
             if progress_tracker:
-                progress_tracker.update("downloading", 100, "Download complete")
+                progress_tracker.update("downloading", 30, "Audio downloaded")
 
             return audio_file, metadata
 
     except asyncio.TimeoutError:
         logger.error("[DOWNLOAD] Timeout")
-        if progress_tracker:
-            progress_tracker.error("Download timed out")
         raise ValueError("Download timed out")
 
     except Exception as e:
         logger.error(f"[DOWNLOAD] Unexpected error: {e}", exc_info=True)
-        if progress_tracker:
-            progress_tracker.error(f"Download error: {e}")
         raise
 
 def _video_height(path: Path) -> int | None:
@@ -274,19 +268,23 @@ async def download_youtube_video(youtube_url: str, progress_tracker: ProgressTra
             # download pass (e.g. a reanalyze) instead of being served forever.
             logger.info(f"[VIDEO] Checking cache: {cache_dir}")
             cached_files = _cached_files(cache_dir, "video")
+            stale: Path | None = None
             if cached_files:
                 height = _video_height(cached_files[0])
                 if height is None or height >= 720:
                     logger.info(f"[VIDEO] Found cached file: {cached_files[0]} ({height}p)")
                     if progress_tracker:
-                        progress_tracker.update("downloading", 50, "Using cached video")
+                        progress_tracker.update("downloading", 60, "Using cached video")
                     return str(cached_files[0])
                 logger.info(f"[VIDEO] Cached file is only {height}p — re-downloading at higher quality")
-                for f in cached_files:
+                # Set aside, not deleted: it's what we fall back to if the
+                # download fails.
+                stale = cached_files[0].rename(cache_dir / f"stale-{cached_files[0].name}")
+                for f in cached_files[1:]:
                     f.unlink(missing_ok=True)
 
             if progress_tracker:
-                progress_tracker.update("downloading", 20, "Downloading video from YouTube...")
+                progress_tracker.update("downloading", 35, "Downloading video...")
 
             output_template = str(cache_dir / "video.%(ext)s")
             logger.info(f"[VIDEO] Output template: {output_template}")
@@ -306,14 +304,21 @@ async def download_youtube_video(youtube_url: str, progress_tracker: ProgressTra
 
             logger.info(f"[VIDEO] Running yt-dlp...")
 
-            proc = await _run_yt_dlp(cmd, timeout=600, label="VIDEO")
+            try:
+                proc = await _run_yt_dlp(cmd, timeout=600, label="VIDEO")
+            except BaseException:
+                if stale:
+                    stale.rename(cached_files[0])
+                raise
 
             logger.info(f"[VIDEO] Process completed with return code: {proc.returncode}")
 
             if proc.returncode != 0:
                 logger.error(f"[VIDEO] Error: {proc.stderr}")
-                if progress_tracker:
-                    progress_tracker.error(f"Video download failed: {proc.stderr}")
+                if stale:
+                    logger.warning("[VIDEO] Keeping the lower-resolution copy")
+                    stale.rename(cached_files[0])
+                    return str(cached_files[0])
                 raise ValueError(f"yt-dlp failed: {proc.stderr}")
 
             # Find resulting file
@@ -323,25 +328,21 @@ async def download_youtube_video(youtube_url: str, progress_tracker: ProgressTra
 
             if not files:
                 logger.error(f"[VIDEO] No video file created in {cache_dir}")
-                if progress_tracker:
-                    progress_tracker.error("No video file created")
                 raise ValueError("No video file created")
 
+            if stale:
+                stale.unlink(missing_ok=True)
             video_file = str(files[0])
             logger.info(f"[VIDEO] Success! Returning file: {video_file}")
 
             if progress_tracker:
-                progress_tracker.update("downloading", 80, "Video download complete")
+                progress_tracker.update("downloading", 60, "Video downloaded")
 
             return video_file
 
     except asyncio.TimeoutError:
         logger.error("[VIDEO] Process timed out after 10 minutes")
-        if progress_tracker:
-            progress_tracker.error("Video download timed out")
         raise ValueError("Video download timed out - video may be too long or connection too slow")
     except Exception as e:
         logger.error(f"[VIDEO] Unexpected error: {str(e)}", exc_info=True)
-        if progress_tracker:
-            progress_tracker.error(f"Video download error: {str(e)}")
         raise

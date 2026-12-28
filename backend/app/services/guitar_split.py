@@ -24,10 +24,6 @@ especially from the fallback path. This is why the feature is labelled beta.
 from __future__ import annotations
 
 import logging
-import subprocess
-import tempfile
-from pathlib import Path
-
 import numpy as np
 import soundfile as sf
 
@@ -143,31 +139,13 @@ def _register_split(
     return rhythm, lead
 
 
-def _encode_mp3(samples: np.ndarray, sr: int, out_path: Path) -> None:
-    """Write samples to a 192 kbps mp3 via ffmpeg, matching the other stems."""
-    samples = np.clip(samples, -1.0, 1.0).astype(np.float32)
-    with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as tmp:
-        wav_path = Path(tmp.name)
-    try:
-        sf.write(str(wav_path), samples, sr)
-        cmd = [
-            "ffmpeg", "-y", "-loglevel", "error",
-            "-i", str(wav_path),
-            "-b:a", "192k",
-            str(out_path),
-        ]
-        subprocess.run(cmd, check=True)
-    finally:
-        wav_path.unlink(missing_ok=True)
-
-
 def split_guitar_roles(
     guitar_stem_path: str,
     rhythm_out: str,
     lead_out: str,
 ) -> str:
     """
-    Split a guitar stem into rhythm and lead mp3s written to the given paths.
+    Split a guitar stem into rhythm and lead FLACs written to the given paths.
 
     Returns the name of the method used ("panning" or "register") so the
     caller can surface how the split was produced.
@@ -199,7 +177,7 @@ def split_guitar_roles(
         rhythm, lead = _register_split(0.5 * (left + right), sr)
         method = "register"
 
-    _encode_mp3(rhythm, sr, Path(rhythm_out))
-    _encode_mp3(lead, sr, Path(lead_out))
+    for samples, path in ((rhythm, rhythm_out), (lead, lead_out)):
+        sf.write(path, np.clip(samples, -1.0, 1.0), sr, format="FLAC", subtype="PCM_16")
     logger.info(f"[GUITAR-SPLIT] Wrote {rhythm_out} and {lead_out}")
     return method

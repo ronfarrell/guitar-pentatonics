@@ -3,7 +3,9 @@ import { buildFretboard, FRET_COUNT } from "../theory/fretboard";
 import { getScaleNotes, getPentatonicSubset } from "../theory/scales";
 import type { ScaleType } from "../theory/scales";
 import FretboardColorSettings from "./FretboardColorSettings";
-import type { FretboardColors } from "./FretboardColorSettings";
+import type { FretboardColors } from "../theme/fretboardColors";
+import { usePlayedStroke } from "../hooks/usePlayedStroke";
+import type { Stroke } from "../theory/phrases";
 
 type FretboardProps = {
   root: string;
@@ -15,7 +17,13 @@ type FretboardProps = {
   chordNotes?: string[];
   colors: FretboardColors;
   onColorsChange: (colors: FretboardColors) => void;
+  /** Beta: notes to light up as they play, and where playback is. */
+  strokes?: Stroke[] | null;
+  getTime?: () => number;
 };
+
+// How far ahead to show, so the hand can get there in time
+const STROKES_AHEAD = 2;
 
 const Fretboard = ({
   root,
@@ -27,6 +35,8 @@ const Fretboard = ({
   chordNotes,
   colors,
   onColorsChange,
+  strokes = null,
+  getTime,
 }: FretboardProps) => {
   const fretboard = useMemo(() => buildFretboard(FRET_COUNT), []);
 
@@ -61,6 +71,19 @@ const Fretboard = ({
     }
   }, [currentChord]);
 
+  const { index: strokeIdx, sounding } = usePlayedStroke(strokes, getTime);
+  // "string-fret" → 0 for the note being played, 1.. for the ones after it
+  const hits = useMemo(() => {
+    const map = new Map<string, number>();
+    if (!strokes) return map;
+    for (let ahead = STROKES_AHEAD; ahead >= 0; ahead--) {
+      const stroke = strokes[strokeIdx + ahead];
+      if (!stroke || (ahead === 0 && !sounding)) continue;
+      for (const note of stroke.notes) map.set(`${note.string}-${note.fret}`, ahead);
+    }
+    return map;
+  }, [strokes, strokeIdx, sounding]);
+
   const [showSettings, setShowSettings] = useState(false);
 
   const cssVars = {
@@ -86,11 +109,7 @@ const Fretboard = ({
             <>
               <span>
                 Chord tones:{" "}
-                <span className="chord-tone-label">{chordNotes[0]}</span>
-                {" • "}
-                <span className="chord-tone-label">{chordNotes[1]}</span>
-                {" • "}
-                <span className="chord-tone-label">{chordNotes[2]}</span>
+                <span className="chord-tone-label">{chordNotes.join(" • ")}</span>
               </span>
               <span>Scale: {scaleNotes.join(" • ")}</span>
             </>
@@ -159,7 +178,7 @@ const Fretboard = ({
 
       {/* FRETBOARD */}
       <div className="fretboard-scroll">
-        <div className="fretboard-grid">
+        <div className={`fretboard-grid${strokes ? " fretboard-grid--notes" : ""}`}>
           <div className="fretboard-row header-row">
             <div className="string-name header-cell">String</div>
             {Array.from({ length: FRET_COUNT + 1 }, (_, fret) => (
@@ -189,8 +208,14 @@ const Fretboard = ({
                   else if (scaleNotes.includes(note)) cls += " scale-note";
                 }
 
+                const ahead = hits.get(`${index}-${fret}`);
+                if (ahead === 0) cls += " played-note";
+                else if (ahead) cls += ` upcoming-note upcoming-note--${ahead}`;
+
                 return (
-                  <div key={`${note}-${fret}`} className={cls}>
+                  // Remounting a played cell restarts its flash when the same
+                  // note is picked twice in a row
+                  <div key={ahead === 0 ? `played-${strokeIdx}` : `${note}-${fret}`} className={cls}>
                     {note}
                   </div>
                 );

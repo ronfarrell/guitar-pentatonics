@@ -1,12 +1,16 @@
 import { useEffect, useRef, useState } from "react";
 import { api } from "../services/api";
 import type { YouTubeSearchResult } from "../services/api";
+import { cleanYoutubeUrl } from "../services/youtubeUrl";
+import type { JobProgress } from "../services/jobs";
 
 type Props = {
   youtubeUrl: string;
   setYoutubeUrl: (v: string) => void;
   onAnalyze: (url: string) => void;
   loading: boolean;
+  progress: JobProgress | null;
+  error: string | null;
 };
 
 const SEARCH_DEBOUNCE_MS = 350;
@@ -44,6 +48,8 @@ export default function Controls({
   setYoutubeUrl,
   onAnalyze,
   loading,
+  progress,
+  error,
 }: Props) {
   const [results, setResults] = useState<YouTubeSearchResult[]>([]);
   const [searching, setSearching] = useState(false);
@@ -115,6 +121,21 @@ export default function Controls({
     onAnalyze(result.url);
   };
 
+  const submit = () => {
+    const url = cleanYoutubeUrl(youtubeUrl) ?? youtubeUrl.trim();
+    setYoutubeUrl(url);
+    onAnalyze(url);
+  };
+
+  // A pasted video link replaces whatever was in the box, minus the playlist
+  // and share parameters. Anything else pastes as usual.
+  const handlePaste = (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const url = cleanYoutubeUrl(e.clipboardData.getData("text"));
+    if (!url) return;
+    e.preventDefault();
+    setYoutubeUrl(url);
+  };
+
   const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Escape") {
       setOpen(false);
@@ -138,7 +159,7 @@ export default function Controls({
       }
     }
     if (e.key === "Enter" && isUrlLike(youtubeUrl) && !loading) {
-      onAnalyze(youtubeUrl);
+      submit();
     }
   };
 
@@ -153,6 +174,7 @@ export default function Controls({
             className="youtube-input"
             value={youtubeUrl}
             onChange={(e) => setYoutubeUrl(e.target.value)}
+            onPaste={handlePaste}
             onKeyDown={handleKeyDown}
             onFocus={() => {
               if (results.length > 0) setOpen(true);
@@ -166,7 +188,7 @@ export default function Controls({
           {searching && <span className="search-spinner" aria-label="Searching" />}
           <button
             className="primary-button"
-            onClick={() => onAnalyze(youtubeUrl)}
+            onClick={submit}
             disabled={loading || !youtubeUrl.trim()}
           >
             {loading ? "Analyzing..." : "Analyze"}
@@ -213,6 +235,19 @@ export default function Controls({
             </ul>
           )}
         </div>
+
+        {loading && progress && (
+          <div className="analysis-progress" role="status">
+            <div className="analysis-progress__track">
+              <div
+                className="analysis-progress__fill"
+                style={{ width: `${Math.max(3, progress.percentage)}%` }}
+              />
+            </div>
+            <span>{progress.message}</span>
+          </div>
+        )}
+        {error && <div className="error" role="alert">{error}</div>}
       </div>
     </div>
   );

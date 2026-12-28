@@ -1,118 +1,103 @@
 """Main analysis orchestration service"""
+import logging
+import re
+from pathlib import Path
+
 from app.models.analysis import AnalysisRequest, AnalysisResult
 from app.services.download import download_youtube_audio, download_youtube_video
-from app.services.dsp import analyze_audio
-from app.services.storage import save_analysis, get_cached_analysis
-from app.services.separation import existing_instrumental, separate_instrumental, existing_stems
+from app.services.dsp import ANALYSIS_VERSION, analyze_audio
 from app.services.progress import ProgressTracker
-import logging
+from app.services.separation import existing_instrumental, existing_stems, stems_outdated
+from app.services.storage import get_cached_analysis, outdated_songs, save_analysis, update_chords
 
 logger = logging.getLogger(__name__)
+
+
+def friendly_error(error: Exception) -> str:
+    """The one line of a failure worth showing: yt-dlp errors arrive as whole logs."""
+    lines = [line.strip() for line in str(error).splitlines() if line.strip()]
+    line = next((line for line in reversed(lines) if "ERROR:" in line), lines[-1] if lines else "")
+    line = line.split("ERROR:")[-1]
+    line = re.sub(r"^\s*\[[^\]]*\]\s*(\S+:\s)?", "", line)  # "[youtube] dQw4w9WgXcQ: "
+    line = re.split(r"\s\(caused by|: HTTPS?Connection|\. (?:Please report|Use --|See )", line)[0]
+    return line.strip()[:200] or "Something went wrong"
 
 
 async def process_youtube_video(
     request: AnalysisRequest,
     job_id: str | None = None,
-    preserved_title: str | None = None,
-    use_instrumental: bool = False,
+    force: bool = False,
 ) -> AnalysisResult:
     """
     Complete analysis pipeline with caching and progress tracking:
-    1. Check if video already analyzed → return cached result
-    2. Download audio and video (with caching by URL)
-    3. Run DSP/ML analysis
-    4. Store results
-    5. Return result
+    1. Return the stored result if there is one (unless `force`)
+    2. Download audio and video (cached by URL)
+    3. Detect key, tempo and chords
+    4. Store and return the result
 
-    Args:
-        request: AnalysisRequest with youtube_url
-        job_id: Optional job ID for progress tracking
-        use_instrumental: run chord/key detection on the vocals-stripped
-            instrumental (separating it first if needed) — vocal melody
-            interferes with chord detection, so this gives cleaner chords
-
-    Returns:
-        AnalysisResult with key and chords (cached or newly analyzed)
+    With `force`, the stored result is only replaced once the new one exists,
+    so a failed reanalysis never costs the user the song.
     """
     progress = ProgressTracker(job_id) if job_id else None
-    
+    url = request.youtube_url
+
     try:
-        # Step 1: Check cache first
-        if progress:
-            progress.update("checking_cache", 5, "Checking for cached analysis...")
-        
-        cached_result = get_cached_analysis(request.youtube_url)
-        if cached_result:
-            logger.info(f"Returning cached analysis for: {request.youtube_url}")
+        cached = None if force else get_cached_analysis(url)
+        if cached:
             if progress:
                 progress.complete("Found cached analysis")
-            return cached_result
-        
-        logger.info(f"Processing new video: {request.youtube_url}")
-        
-        # Step 2: Download audio and video (with file caching)
-        if progress:
-            progress.update("downloading", 10, "Downloading video and audio...")
-        
-        audio_path, metadata = await download_youtube_audio(request.youtube_url, progress)
-        logger.info(f"Audio ready at: {audio_path}")
-        
-        
-        video_path = await download_youtube_video(request.youtube_url, progress)
-        logger.info(f"Video ready at: {video_path}")
-        
+            return cached
 
-        # Step 3: Run DSP/ML pipeline
-        analysis_source = audio_path
-        instrumental_path = existing_instrumental(audio_path)
-
-        if use_instrumental:
-            try:
-                instrumental_path = await separate_instrumental(
-                    audio_path, progress, finalize=False, band=(20, 45)
-                )
-                analysis_source = instrumental_path
-                logger.info(f"[ANALYZE] Using instrumental for chord detection: {instrumental_path}")
-            except Exception as e:
-                # Separation is best-effort here — fall back to the full mix
-                logger.warning(f"[ANALYZE] Separation failed, analyzing full mix: {e}")
+        logger.info(f"Processing video: {url}")
+        audio_path, metadata = await download_youtube_audio(url, progress)
+        video_path = await download_youtube_video(url, progress)
 
         if progress:
-            progress.update("analyzing", 50, "Analyzing audio for key and chords...")
+            progress.update("analyzing", 65, "Detecting key and chords...")
+        analysis = await analyze_audio(audio_path)
 
-        analysis_data = await analyze_audio(analysis_source)
-        
         if progress:
-            progress.update("analyzing", 75, "Processing results...")
-        
-        # Step 4: Create result object
+            progress.update("saving", 95, "Saving...")
         result = AnalysisResult(
-            key=analysis_data["key"],
-            chords=analysis_data["chords"],
+            **analysis,
             audio_path=audio_path,
             video_path=video_path,
-            # A backing track / stems generated before a reanalyze are still
-            # valid — they live in the audio cache dir, which reanalysis keeps.
-            instrumental_path=instrumental_path,
+            # Made before a reanalysis, these are still valid: they live in
+            # the audio cache dir, which reanalysis keeps.
+            instrumental_path=existing_instrumental(audio_path),
             stems=existing_stems(audio_path),
-            video_title=metadata.get("title") or preserved_title
+            stems_outdated=stems_outdated(audio_path),
+            video_title=metadata.get("title"),
         )
-        
-        # Step 5: Store in database
-        if progress:
-            progress.update("saving", 90, "Saving to database...")
-        
-        save_analysis(request.youtube_url, result)
-        logger.info(f"Analysis saved for: {request.youtube_url}")
-        
-        # Step 6: Return result
+        save_analysis(url, result, ANALYSIS_VERSION)
         if progress:
             progress.complete("Analysis complete")
-        
         return result
-        
+
     except Exception as e:
-        logger.error(f"Analysis error: {str(e)}")
+        logger.error(f"Analysis error: {e}")
         if progress:
-            progress.error(f"Analysis failed: {str(e)}")
+            progress.error(friendly_error(e))
         raise
+
+
+async def refresh_library(user_id: int, job_id: str) -> None:
+    """Redo the chords of every song an older detector analyzed.
+
+    Works from the audio already on disk and saves song by song, so stopping
+    halfway keeps what's done and a second run picks up the rest.
+    """
+    progress = ProgressTracker(job_id)
+    songs = outdated_songs(user_id, ANALYSIS_VERSION)
+    failed = 0
+    for i, (song_id, audio_path, title) in enumerate(songs):
+        progress.update("analyzing", int(100 * i / len(songs)), f"{i + 1}/{len(songs)}: {title}")
+        try:
+            if not Path(audio_path).exists():
+                raise FileNotFoundError(audio_path)
+            update_chords(song_id, await analyze_audio(audio_path), ANALYSIS_VERSION)
+        except Exception as e:
+            failed += 1
+            logger.error(f"[REFRESH] Song {song_id} failed: {e}")
+    done = len(songs) - failed
+    progress.complete(f"Refreshed {done} songs" + (f", {failed} failed" if failed else ""))

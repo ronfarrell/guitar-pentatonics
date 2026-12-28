@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import type { RefObject } from "react";
-import { api, APIError, mediaUrl } from "../services/api";
-import { registerMedia } from "../services/audioGraph";
+import { api, apiErrorMessage, mediaUrl } from "../services/api";
+import { activateAnalyser, registerMedia, setMediaGain } from "../services/audioGraph";
+import { followJob } from "../services/jobs";
 
 export const STEM_NAMES = ["vocals", "drums", "bass", "guitar", "piano", "other"] as const;
 // Beta: the guitar stem re-split into rhythm/lead. Optional add-ons that only
@@ -10,7 +11,13 @@ export const BETA_GUITAR_STEMS = ["guitar_rhythm", "guitar_lead"] as const;
 export type StemName =
   | (typeof STEM_NAMES)[number]
   | (typeof BETA_GUITAR_STEMS)[number];
-export type StemMix = Record<string, boolean>;
+/** One mixer strip. A muted stem keeps its level for when it comes back. */
+export type StemChannel = { level: number; muted: boolean };
+export type StemMix = {
+  channels: Record<string, StemChannel>;
+  /** While any stem is soloed, only soloed stems are heard. */
+  solo: string[];
+};
 
 /**
  * The stems to actually play/show for a given stem set, in a stable order.
@@ -41,9 +48,17 @@ export type StemPlayer = {
   stemsAvailable: boolean;
   mixActive: boolean;
   mix: StemMix;
-  setStemAudible: (stem: StemName, on: boolean) => void;
+  /** Whether a stem can be heard, with mutes and solos taken into account */
+  isAudible: (stem: StemName) => boolean;
+  channel: (stem: StemName) => StemChannel;
+  setStemLevel: (stem: StemName, level: number) => void;
+  toggleMute: (stem: StemName) => void;
+  toggleSolo: (stem: StemName) => void;
+  resetMix: () => void;
   setMixActive: (on: boolean) => void;
   generateStems: () => void;
+  /** The stems predate the current separation; generateStems() redoes them */
+  stemsOutdated: boolean;
   stemsBusy: boolean;
   stemsProgress: number;
   /** Ordered stems to show in the mixer (accounts for the beta guitar split) */
@@ -58,20 +73,37 @@ export type StemPlayer = {
   error: string | null;
 };
 
-const DEFAULT_MIX: StemMix = {
-  vocals: true,
-  drums: true,
-  bass: true,
-  guitar: true,
-  piano: true,
-  other: true,
-  guitar_rhythm: true,
-  guitar_lead: true,
-};
+const DEFAULT_MIX: StemMix = { channels: {}, solo: [] };
+const DEFAULT_CHANNEL: StemChannel = { level: 1, muted: false };
 
-// A stem plays unless explicitly muted; keys added mid-session (the beta guitar
-// split) default to audible even when the current mix map predates them.
-const stemOn = (mix: StemMix, name: string) => mix[name] ?? true;
+const channelOf = (mix: StemMix, name: string) => mix.channels[name] ?? DEFAULT_CHANNEL;
+
+/** How loud a stem plays, 0 to 1, before the master volume. */
+function gainOf(mix: StemMix, name: string): number {
+  if (mix.solo.length > 0 ? !mix.solo.includes(name) : channelOf(mix, name).muted) return 0;
+  return channelOf(mix, name).level;
+}
+
+const withChannel = (mix: StemMix, name: string, patch: Partial<StemChannel>): StemMix => ({
+  ...mix,
+  channels: { ...mix.channels, [name]: { ...channelOf(mix, name), ...patch } },
+});
+
+// Keeping the tracks with the video: far out, they stop and restart in place,
+// which is audible, so smaller drift is instead worked off by playing slightly
+// fast or slow until within SYNCED. Every track always gets the same treatment,
+// because being out of step with each other is far more audible than being a
+// few hundredths of a second off the picture.
+const HARD_SYNC = 0.25;
+const SOFT_SYNC = 0.04;
+const SYNCED = 0.01;
+const MAX_SPREAD = 0.02;
+const NUDGE = 0.02;
+const SYNC_INTERVAL_MS = 200;
+
+function applyGain(a: HTMLAudioElement, volume: number, gain: number) {
+  a.volume = setMediaGain(a, gain) ? volume : volume * gain;
+}
 
 /**
  * Separated-audio playback: the quick "vocals off" backing track and the
@@ -80,8 +112,9 @@ const stemOn = (mix: StemMix, name: string) => mix[name] ?? true;
  * The video element stays the source of truth for time/transport; when
  * either mode is on, it is muted and hidden Audio elements play the
  * separated tracks, kept in sync with the video's play/pause/seek/rate/
- * volume. In mixer mode all six stems play simultaneously and toggling a
- * stem just mutes its element, so changes are instant and never drift.
+ * volume. The video keeps its sound until every track has loaded, so
+ * switching over never leaves a gap. In mixer mode all six stems play
+ * simultaneously and mixing just changes their volumes, so it's instant.
  *
  * Missing audio is generated on demand by backend Demucs jobs (two-stem for
  * the instrumental, six-stem for the mixer), tracked over the existing
@@ -93,10 +126,11 @@ export function useStemPlayer(
   loadedUrl: string | null,
   instrumentalPath: string | null,
   stemPaths: Record<string, string> | null,
+  stemPathsOutdated: boolean,
 ): StemPlayer {
   // Results produced by separations this session (before analysisData refetch)
   const [separated, setSeparated] = useState<{ url: string; path: string } | null>(null);
-  const [sessionStems, setSessionStems] = useState<{ url: string; stems: Record<string, string> } | null>(null);
+  const [sessionStems, setSessionStems] = useState<{ url: string; stems: Record<string, string>; fresh: boolean } | null>(null);
 
   const [backingUrl, setBackingUrl] = useState<string | null>(null);
   const [mixUrl, setMixUrl] = useState<string | null>(null);
@@ -107,7 +141,8 @@ export function useStemPlayer(
   const [guitarSplitJob, setGuitarSplitJob] = useState<{ url: string; progress: number } | null>(null);
   const [failure, setFailure] = useState<{ url: string; message: string } | null>(null);
 
-  const eventSourceRef = useRef<EventSource | null>(null);
+  // Stops following whichever jobs belong to the current song
+  const stopJobsRef = useRef<Array<() => void>>([]);
   const loadedUrlRef = useRef(loadedUrl);
   useEffect(() => {
     loadedUrlRef.current = loadedUrl;
@@ -116,8 +151,13 @@ export function useStemPlayer(
   // Drop any in-flight progress stream when the song changes / on unmount
   useEffect(() => {
     return () => {
-      eventSourceRef.current?.close();
-      eventSourceRef.current = null;
+      stopJobsRef.current.forEach((stop) => stop());
+      stopJobsRef.current = [];
+      // Their results are ignored from here on, so don't show them as running
+      // if this song is loaded again; asking again rejoins or reuses the work.
+      setInstrumentalJob(null);
+      setStemsJob(null);
+      setGuitarSplitJob(null);
     };
   }, [loadedUrl]);
 
@@ -125,15 +165,16 @@ export function useStemPlayer(
     instrumentalPath ??
     (separated && separated.url === loadedUrl ? separated.path : null);
   const stems =
-    stemPaths ??
-    (sessionStems && sessionStems.url === loadedUrl ? sessionStems.stems : null);
+    (sessionStems && sessionStems.url === loadedUrl ? sessionStems.stems : null) ?? stemPaths;
+  const stemsOutdated =
+    !!stems && stemPathsOutdated && !(sessionStems?.url === loadedUrl && sessionStems.fresh);
 
   const mixActive = !!loadedUrl && mixUrl === loadedUrl && !!stems;
   const backingActive = !mixActive && !!loadedUrl && backingUrl === loadedUrl && !!instrumental;
   const mix: StemMix =
     mixState && mixState.url === loadedUrl ? mixState.mix : DEFAULT_MIX;
 
-  const vocalsOff = mixActive ? !mix.vocals : backingActive;
+  const vocalsOff = mixActive ? gainOf(mix, "vocals") === 0 : backingActive;
   const vocalsBusy = !!loadedUrl && instrumentalJob?.url === loadedUrl;
   const stemsBusy = !!loadedUrl && stemsJob?.url === loadedUrl;
   const guitarSplitBusy = !!loadedUrl && guitarSplitJob?.url === loadedUrl;
@@ -157,14 +198,15 @@ export function useStemPlayer(
   }, [mixActive, backingActive, stems, instrumental]);
 
   const audioMapRef = useRef<Map<string, HTMLAudioElement>>(new Map());
-  const mixRef = useRef(mix);
+  // Per-track gain the engine applies on top of the master volume. The
+  // instrumental isn't a mixer stem, so it always plays at full level.
+  const gainRef = useRef<(key: string) => number>(() => 1);
   useEffect(() => {
-    mixRef.current = mix;
-  }, [mix]);
-  const mixActiveRef = useRef(mixActive);
-  useEffect(() => {
-    mixActiveRef.current = mixActive;
-  }, [mixActive]);
+    gainRef.current = (key) => (mixActive ? gainOf(mix, key) : 1);
+    const video = videoRef.current;
+    if (!video) return;
+    audioMapRef.current.forEach((a, key) => applyGain(a, video.volume, gainRef.current(key)));
+  }, [mix, mixActive, videoRef]);
 
   const tracksKey = tracks.map((t) => t.src).join("|");
 
@@ -173,66 +215,130 @@ export function useStemPlayer(
     const video = videoRef.current;
     if (!video || tracks.length === 0) return;
 
+    activateAnalyser(); // puts the tracks on one clock; see audioGraph
     const audios = new Map<string, HTMLAudioElement>();
     const unregister: Array<() => void> = [];
     for (const t of tracks) {
       const a = new Audio();
-      // Set before the src: a CORS-clean element is what lets the visualizer
-      // tap this stem when the backend is on another origin.
-      a.crossOrigin = "anonymous";
-      a.src = t.src;
       a.preload = "auto";
-      a.volume = video.volume;
-      a.playbackRate = video.playbackRate;
-      a.muted = mixActiveRef.current ? !stemOn(mixRef.current, t.key) : false;
       audios.set(t.key, a);
       // These replace the video's own audio, so the visualizer follows them.
       unregister.push(registerMedia(a));
+      applyGain(a, video.volume, gainRef.current(t.key));
     }
     audioMapRef.current = audios;
-    video.muted = true;
+    const all = [...audios.values()];
 
-    const each = (fn: (a: HTMLAudioElement) => void) => audios.forEach(fn);
-    const syncTime = () => each((a) => { a.currentTime = video.currentTime; });
-    const onPlay = () => {
-      syncTime();
-      each((a) => a.play().catch(() => {}));
-    };
-    const onPause = () => each((a) => a.pause());
-    const onSeeked = syncTime;
-    const onRateChange = () => each((a) => { a.playbackRate = video.playbackRate; });
-    const onVolumeChange = () => each((a) => { a.volume = video.volume; });
-    const onTimeUpdate = () => {
-      // correct drift; big jumps are handled by seeked
-      if (video.paused) return;
-      each((a) => {
-        if (Math.abs(a.currentTime - video.currentTime) > 0.3) {
-          a.currentTime = video.currentTime;
-        }
+    // Tracks only ever start together: align() stops them and moves them to
+    // the video's position, and once every one has data there they all go.
+    let aligning = true;
+    const align = () => {
+      aligning = true;
+      all.forEach((a) => {
+        a.pause();
+        a.currentTime = video.currentTime;
+        a.playbackRate = video.playbackRate;
       });
+      startIfReady();
+    };
+    const startIfReady = () => {
+      if (!aligning || !all.every((a) => a.readyState >= 3 && !a.seeking)) return;
+      if (!video.paused && Math.abs(all[0].currentTime - video.currentTime) > HARD_SYNC) {
+        // Loading took a while and the video has moved on: catch up first
+        all.forEach((a) => { a.currentTime = video.currentTime; });
+        return;
+      }
+      aligning = false;
+      video.muted = true;
+      if (!video.paused && video.readyState >= 3) all.forEach((a) => a.play().catch(() => {}));
+    };
+    const pause = () => all.forEach((a) => a.pause());
+    const onRateChange = () => all.forEach((a) => { a.playbackRate = video.playbackRate; });
+    const onVolumeChange = () =>
+      audios.forEach((a, key) => applyGain(a, video.volume, gainRef.current(key)));
+    const onFailed = () => {
+      // Without every track there's no full mix: hand back to the video.
+      setFailure({ url: loadedUrlRef.current ?? "", message: "Couldn't load the separated audio" });
+      setMixUrl(null);
+      setBackingUrl(null);
     };
 
-    video.addEventListener("play", onPlay);
-    video.addEventListener("pause", onPause);
-    video.addEventListener("seeked", onSeeked);
+    const syncTimer = setInterval(() => {
+      if (aligning || video.paused || video.seeking || video.readyState < 3) return;
+      const times = all.map((a) => a.currentTime);
+      const drift = times[0] - video.currentTime;
+      if (
+        Math.abs(drift) > HARD_SYNC ||
+        Math.max(...times) - Math.min(...times) > MAX_SPREAD ||
+        all.some((a) => a.paused)
+      ) {
+        // Past the end of the shortest track there's nothing to line up
+        if (!all.some((a) => a.ended)) align();
+        return;
+      }
+      const rate = video.playbackRate;
+      if (Math.abs(drift) > SOFT_SYNC) {
+        const nudged = rate * (drift > 0 ? 1 - NUDGE : 1 + NUDGE);
+        all.forEach((a) => { a.playbackRate = nudged; });
+      } else if (Math.abs(drift) < SYNCED) {
+        onRateChange();
+      }
+    }, SYNC_INTERVAL_MS);
+
+    // Downloaded whole rather than streamed. Browsers allow six connections
+    // per server and a streaming element can hold on to one indefinitely, so
+    // seven stems and a video would wait on each other forever. Seeking is
+    // instant this way too.
+    const download = new AbortController();
+    const objectUrls: string[] = [];
+    for (const t of tracks) {
+      fetch(t.src, { signal: download.signal })
+        .then((res) => (res.ok ? res.blob() : Promise.reject(new Error(`HTTP ${res.status}`))))
+        .then((blob) => {
+          if (download.signal.aborted) return;
+          const url = URL.createObjectURL(blob);
+          objectUrls.push(url);
+          const a = audios.get(t.key)!;
+          a.src = url;
+          a.currentTime = video.currentTime;
+        })
+        .catch(() => {
+          if (!download.signal.aborted) onFailed();
+        });
+    }
+
+    all.forEach((a) => {
+      a.addEventListener("canplay", startIfReady);
+      a.addEventListener("seeked", startIfReady);
+      a.addEventListener("error", onFailed);
+    });
+    video.addEventListener("playing", align);
+    video.addEventListener("seeked", align);
+    video.addEventListener("pause", pause);
+    // The video ran out of data: hold the tracks until "playing" fires again
+    video.addEventListener("waiting", pause);
     video.addEventListener("ratechange", onRateChange);
     video.addEventListener("volumechange", onVolumeChange);
-    video.addEventListener("timeupdate", onTimeUpdate);
-
-    syncTime();
-    if (!video.paused) each((a) => a.play().catch(() => {}));
+    align();
 
     return () => {
-      video.removeEventListener("play", onPlay);
-      video.removeEventListener("pause", onPause);
-      video.removeEventListener("seeked", onSeeked);
+      clearInterval(syncTimer);
+      download.abort();
+      video.removeEventListener("playing", align);
+      video.removeEventListener("seeked", align);
+      video.removeEventListener("pause", pause);
+      video.removeEventListener("waiting", pause);
       video.removeEventListener("ratechange", onRateChange);
       video.removeEventListener("volumechange", onVolumeChange);
-      video.removeEventListener("timeupdate", onTimeUpdate);
-      each((a) => {
+      all.forEach((a) => {
+        a.removeEventListener("canplay", startIfReady);
+        a.removeEventListener("seeked", startIfReady);
+        // Clearing the src below fires "error"
+        a.removeEventListener("error", onFailed);
         a.pause();
         a.src = "";
       });
+      objectUrls.forEach((url) => URL.revokeObjectURL(url));
       unregister.forEach((off) => off());
       audioMapRef.current = new Map();
       video.muted = false;
@@ -240,24 +346,28 @@ export function useStemPlayer(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tracksKey]);
 
-  // Mixer toggles just mute/unmute the already-playing stem elements
-  useEffect(() => {
-    if (!mixActive || !stems) return;
-    for (const name of playableStems(stems)) {
-      const a = audioMapRef.current.get(name);
-      if (a) a.muted = !stemOn(mix, name);
-    }
-  }, [mix, mixActive, stems]);
-
-  function setStemAudible(stem: StemName, on: boolean) {
+  function updateMix(change: (mix: StemMix) => StemMix) {
     if (!loadedUrl) return;
-    setMixState({ url: loadedUrl, mix: { ...mix, [stem]: on } });
+    setMixState((prev) => ({
+      url: loadedUrl,
+      mix: change(prev?.url === loadedUrl ? prev.mix : DEFAULT_MIX),
+    }));
   }
+
+  const setStemLevel = (stem: StemName, level: number) =>
+    updateMix((m) => withChannel(m, stem, { level, muted: false }));
+  const toggleMute = (stem: StemName) =>
+    updateMix((m) => withChannel(m, stem, { muted: !channelOf(m, stem).muted }));
+  const toggleSolo = (stem: StemName) =>
+    updateMix((m) => ({
+      ...m,
+      solo: m.solo.includes(stem) ? m.solo.filter((s) => s !== stem) : [...m.solo, stem],
+    }));
 
   function activateMix(vocalsAudible: boolean) {
     if (!loadedUrl) return;
     if (!mixState || mixState.url !== loadedUrl) {
-      setMixState({ url: loadedUrl, mix: { ...DEFAULT_MIX, vocals: vocalsAudible } });
+      setMixState({ url: loadedUrl, mix: withChannel(DEFAULT_MIX, "vocals", { muted: !vocalsAudible }) });
     }
     setMixUrl(loadedUrl);
   }
@@ -279,7 +389,12 @@ export function useStemPlayer(
   function toggleVocals() {
     if (!loadedUrl) return;
     if (mixActive) {
-      setStemAudible("vocals", !mix.vocals);
+      // Un-soloing too: "vocals off" has to mean what it says
+      const on = vocalsOff;
+      updateMix((m) => ({
+        ...withChannel(m, "vocals", on ? { muted: false, level: channelOf(m, "vocals").level || 1 } : { muted: true }),
+        solo: on ? [] : m.solo.filter((s) => s !== "vocals"),
+      }));
       return;
     }
     if (backingActive) {
@@ -300,8 +415,8 @@ export function useStemPlayer(
   }
 
   /**
-   * Run a backend separation job, following its progress stream, then
-   * refetch the analysis (jobs store results server-side) and apply it.
+   * Follow a backend separation job, then refetch the analysis (jobs store
+   * results server-side) and apply it.
    */
   function trackJob(
     url: string,
@@ -314,22 +429,9 @@ export function useStemPlayer(
       setFailure({ url, message });
       setJob(null);
     };
-
-    const es = api.analysis.streamProgress(jobId);
-    eventSourceRef.current = es;
-
-    es.onmessage = (event) => {
-      if (loadedUrlRef.current !== url) {
-        es.close();
-        return;
-      }
-      const data = JSON.parse(event.data);
-      if (typeof data.percentage === "number" && data.percentage >= 0) {
-        setJob({ url, progress: data.percentage });
-      }
-      if (data.status === "completed") {
-        es.close();
-        eventSourceRef.current = null;
+    const stop = followJob(jobId, {
+      onProgress: (p) => setJob({ url, progress: Math.max(0, p.percentage) }),
+      onDone: () => {
         api.analysis
           .analyze(url)
           .then((result) => {
@@ -338,19 +440,10 @@ export function useStemPlayer(
             else fail(failMessage);
           })
           .catch(() => fail(failMessage));
-      } else if (data.status === "error") {
-        es.close();
-        eventSourceRef.current = null;
-        fail(data.message || failMessage);
-      }
-    };
-
-    es.onerror = () => {
-      es.close();
-      eventSourceRef.current = null;
-      if (loadedUrlRef.current !== url) return;
-      fail("Connection lost");
-    };
+      },
+      onError: fail,
+    });
+    stopJobsRef.current.push(stop);
   }
 
   async function startInstrumentalJob(url: string) {
@@ -377,7 +470,7 @@ export function useStemPlayer(
       }
       trackJob(url, res.job_id!, setInstrumentalJob, (r) => apply(r.instrumental_path), "Backing track unavailable");
     } catch (err) {
-      setFailure({ url, message: err instanceof APIError ? err.message : "Vocal separation failed" });
+      setFailure({ url, message: apiErrorMessage(err) });
       setInstrumentalJob(null);
     }
   }
@@ -387,16 +480,19 @@ export function useStemPlayer(
     setFailure(null);
 
     const wasVocalsOff = vocalsOff;
+    const redo = !!stems;
     const apply = (result: Record<string, string> | undefined) => {
       if (!result) return false;
-      setSessionStems({ url, stems: result });
-      setMixState({ url, mix: { ...DEFAULT_MIX, vocals: !wasVocalsOff } });
+      setSessionStems({ url, stems: result, fresh: true });
+      // A redo keeps the mix that was dialled in
+      if (!redo)
+        setMixState({ url, mix: withChannel(DEFAULT_MIX, "vocals", { muted: wasVocalsOff }) });
       setMixUrl(url);
       return true;
     };
 
     try {
-      const res = await api.analysis.startStems(url);
+      const res = await api.analysis.startStems(url, redo);
       if (loadedUrlRef.current !== url) return;
       if (res.status === "completed") {
         if (apply(res.stems)) setStemsJob(null);
@@ -408,7 +504,7 @@ export function useStemPlayer(
       }
       trackJob(url, res.job_id!, setStemsJob, (r) => apply(r.stems), "Stems unavailable");
     } catch (err) {
-      setFailure({ url, message: err instanceof APIError ? err.message : "Stem split failed" });
+      setFailure({ url, message: apiErrorMessage(err) });
       setStemsJob(null);
     }
   }
@@ -424,10 +520,9 @@ export function useStemPlayer(
 
     const apply = (result: Record<string, string> | undefined) => {
       if (!result || !result.guitar_rhythm || !result.guitar_lead) return false;
-      setSessionStems({ url, stems: result });
-      // Keep the mixer active and current toggles; the new role stems default
-      // to audible via stemOn(). Turn the combined guitar off is unnecessary —
-      // playableStems() drops it when the role stems are present.
+      setSessionStems({ url, stems: result, fresh: !stemsOutdated });
+      // Keep the current mix; the new role stems start at full level, and
+      // playableStems() drops the combined guitar when they're present.
       setMixUrl(url);
       return true;
     };
@@ -445,7 +540,7 @@ export function useStemPlayer(
       }
       trackJob(url, res.job_id!, setGuitarSplitJob, (r) => apply(r.stems), "Guitar split unavailable");
     } catch (err) {
-      setFailure({ url, message: err instanceof APIError ? err.message : "Guitar split failed" });
+      setFailure({ url, message: apiErrorMessage(err) });
       setGuitarSplitJob(null);
     }
   }
@@ -458,9 +553,15 @@ export function useStemPlayer(
     stemsAvailable: !!stems,
     mixActive,
     mix,
-    setStemAudible,
+    isAudible: (stem) => gainOf(mix, stem) > 0,
+    channel: (stem) => channelOf(mix, stem),
+    setStemLevel,
+    toggleMute,
+    toggleSolo,
+    resetMix: () => updateMix(() => DEFAULT_MIX),
     setMixActive,
     generateStems,
+    stemsOutdated,
     stemsBusy,
     stemsProgress: stemsBusy && stemsJob ? stemsJob.progress : 0,
     mixerStems: stems ? playableStems(stems) : [],

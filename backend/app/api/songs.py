@@ -1,11 +1,11 @@
-import asyncio
 import uuid
 import shutil
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException
 from app.api.deps import current_user
-from app.services.storage import list_library, remove_from_library, in_library, clear_cache_for_reanalyze
-from app.services.analysis import process_youtube_video
+from app.services.storage import list_library, remove_from_library, in_library, get_song_source
+from app.services.analysis import process_youtube_video, refresh_library
+from app.services.dsp import ANALYSIS_VERSION
 from app.services.background import spawn
 from app.models.analysis import AnalysisRequest
 
@@ -39,6 +39,8 @@ def list_cached_songs(user: dict = Depends(current_user)):
                 "url_hash": r[2],
                 "key": r[3],
                 "video_title": r[4],
+                # Analyzed before the current chord detection; see POST /songs/refresh
+                "outdated": r[5] < ANALYSIS_VERSION,
             }
             for r in rows
         ]
@@ -63,19 +65,37 @@ def delete_song(song_id: int, user: dict = Depends(current_user)):
     return {"status": "deleted", "id": song_id}
 
 
+# user id -> job id of their running library refresh
+_refreshes: dict[int, str] = {}
+
+
+@router.post("/refresh")
+async def refresh_songs(user: dict = Depends(current_user)):
+    """Redo the chords of every library song analyzed by an older detector.
+
+    Joins the refresh already running, if there is one.
+    """
+    user_id = user["id"]
+    if user_id not in _refreshes:
+        job_id = str(uuid.uuid4())
+        _refreshes[user_id] = job_id
+        task = spawn(refresh_library(user_id, job_id), f"refresh:{job_id}")
+        task.add_done_callback(lambda _: _refreshes.pop(user_id, None))
+    return {"job_id": _refreshes[user_id]}
+
+
 @router.post("/{song_id}/reanalyze")
 async def reanalyze_song(song_id: int, user: dict = Depends(current_user)):
     """
     Re-run chord/key detection for a song.
 
-    Chords-only: audio and video caches are kept. Detection runs on the
-    vocals-stripped instrumental (separated first if needed) since vocal
-    melody interferes with chord recognition — this is the accuracy pass.
+    Audio, video and stems are kept, and the current chords stay in place
+    until the new ones are ready.
     """
     if not in_library(user["id"], song_id):
         raise HTTPException(status_code=404, detail="Song not found")
 
-    youtube_url, video_title = clear_cache_for_reanalyze(song_id)
+    youtube_url, _ = get_song_source(song_id)
 
     if not youtube_url:
         raise HTTPException(status_code=404, detail="Song not found")
@@ -87,8 +107,7 @@ async def reanalyze_song(song_id: int, user: dict = Depends(current_user)):
         process_youtube_video(
             AnalysisRequest(youtube_url=youtube_url),
             job_id,
-            preserved_title=video_title,
-            use_instrumental=True,
+            force=True,
         ),
         f"reanalyze:{job_id}",
     )

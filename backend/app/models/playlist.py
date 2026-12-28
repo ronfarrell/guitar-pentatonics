@@ -27,3 +27,25 @@ class Playlist(BaseModel):
 
 class PlaylistList(BaseModel):
     playlists: list[Playlist]
+
+
+class TidySong(BaseModel):
+    id: int
+    title: str
+
+
+class TidiedPlaylist(BaseModel):
+    id: int
+    name: str
+    # Made by the tidy-up, rather than already there
+    created: bool
+    songs: list[TidySong]
+
+
+class TidyRun(BaseModel):
+    id: int
+    playlists: list[TidiedPlaylist]
+
+
+class TidyUndo(BaseModel):
+    run_id: int

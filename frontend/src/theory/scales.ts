@@ -12,6 +12,10 @@ export type ScaleType =
   | "Mixolydian"
   | "Lydian"
   | "Phrygian"
+  | "Locrian"
+  | "Major Blues"
+  | "Melodic Minor"
+  | "Phrygian Dominant"
   | "Major Triad"
   | "Minor Triad"
   | "Diminished Triad"
@@ -21,14 +25,18 @@ export const SCALE_TYPES: ScaleType[] = [
   "Major",
   "Natural Minor",
   "Harmonic Minor",
+  "Melodic Minor",
   "Major Pentatonic",
   "Minor Pentatonic",
   "Blues",
+  "Major Blues",
   "Major + Minor Pentatonic",
   "Dorian",
   "Mixolydian",
   "Lydian",
   "Phrygian",
+  "Phrygian Dominant",
+  "Locrian",
 ];
 
 export const TRIAD_TYPES: ScaleType[] = [
@@ -44,6 +52,7 @@ export const isTriadType = (s: ScaleType): boolean =>
 const MAJOR_TO_MINOR: Partial<Record<ScaleType, ScaleType>> = {
   Major: "Natural Minor",
   "Major Pentatonic": "Minor Pentatonic",
+  "Major Blues": "Blues",
   "Major Triad": "Minor Triad",
   Mixolydian: "Dorian",
   Lydian: "Dorian",
@@ -52,6 +61,7 @@ const MAJOR_TO_MINOR: Partial<Record<ScaleType, ScaleType>> = {
 const MINOR_TO_MAJOR: Partial<Record<ScaleType, ScaleType>> = {
   "Natural Minor": "Major",
   "Harmonic Minor": "Major",
+  "Melodic Minor": "Major",
   "Minor Pentatonic": "Major Pentatonic",
   "Minor Triad": "Major Triad",
   Dorian: "Mixolydian",
@@ -105,6 +115,12 @@ const SCALE_FORMULAS: Record<ScaleType, number[]> = {
   // 1 b3 4 b5 5 b7
   Blues: [0, 3, 5, 6, 7, 10],
 
+  // 1 2 b3 3 5 6
+  "Major Blues": [0, 2, 3, 4, 7, 9],
+
+  // 1 2 b3 4 5 6 7 (ascending form)
+  "Melodic Minor": [0, 2, 3, 5, 7, 9, 11],
+
   // Combined major and minor pentatonic
   "Major + Minor Pentatonic": [0, 2, 3, 4, 7, 9, 10],
 
@@ -119,6 +135,12 @@ const SCALE_FORMULAS: Record<ScaleType, number[]> = {
 
   // 1 b2 b3 4 5 b6 b7
   Phrygian: [0, 1, 3, 5, 7, 8, 10],
+
+  // 1 b2 3 4 5 b6 b7
+  "Phrygian Dominant": [0, 1, 4, 5, 7, 8, 10],
+
+  // 1 b2 b3 4 b5 b6 b7
+  Locrian: [0, 1, 3, 5, 6, 8, 10],
 
   // Triads: root, third, fifth
   "Major Triad": [0, 4, 7],
@@ -144,9 +166,11 @@ const PENTATONIC_BASE: Partial<Record<ScaleType, ScaleType>> = {
   Lydian: "Major Pentatonic",
   "Natural Minor": "Minor Pentatonic",
   "Harmonic Minor": "Minor Pentatonic",
+  "Melodic Minor": "Minor Pentatonic",
   Dorian: "Minor Pentatonic",
   Phrygian: "Minor Pentatonic",
   Blues: "Minor Pentatonic",
+  "Major Blues": "Major Pentatonic",
 };
 
 /**

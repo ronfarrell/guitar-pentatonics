@@ -2,8 +2,9 @@ from fastapi import APIRouter, Depends
 from fastapi.responses import StreamingResponse, FileResponse
 from fastapi import HTTPException
 from pathlib import Path
-from app.models.analysis import AnalysisRequest, AnalysisResult, Chord
-from app.services.analysis import process_youtube_video
+from app.models.analysis import AnalysisRequest, AnalysisResult, StemsRequest
+from app.services.analysis import friendly_error, process_youtube_video
+from app.services.notes import cached_tab, make_tab
 from app.services.progress import get_progress, cleanup_progress, ProgressTracker
 from app.services.separation import (
     separate_instrumental,
@@ -11,6 +12,7 @@ from app.services.separation import (
     separate_stems,
     separate_guitar_roles,
     existing_stems,
+    stems_outdated,
     BETA_GUITAR_STEMS,
 )
 from app.services.storage import get_cached_analysis, set_instrumental_path, add_to_library
@@ -20,6 +22,7 @@ import logging
 import uuid
 import asyncio
 import json
+import mimetypes
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -35,21 +38,6 @@ def demo_analysis():
             {"start": 4, "end": 8, "chord": "F"},
             {"start": 8, "end": 12, "chord": "C"},
         ],
-    }
-
-
-@router.post("/test")
-async def test_endpoint(request: AnalysisRequest):
-    """Simple test endpoint"""
-    logger.info(f"Test endpoint hit with: {request.youtube_url}")
-    return {
-        "status": "test_ok",
-        "received_url": request.youtube_url,
-        "key": "C Major",
-        "chords": [
-            {"start": 0, "end": 2, "chord": "C"},
-            {"start": 2, "end": 4, "chord": "G"},
-        ]
     }
 
 
@@ -106,13 +94,24 @@ async def stream_analysis_progress(job_id: str):
     async def progress_generator():
         import time
         last_keepalive = time.monotonic()
+        missing = 0
         try:
             while True:
                 progress = get_progress(job_id)
                 if progress:
                     yield f"data: {json.dumps(progress)}\n\n"
                     if progress["status"] in ["completed", "error"]:
-                        cleanup_progress(job_id)
+                        # Later, not now: another tab may be following the same
+                        # job, or this one may reconnect to read the outcome.
+                        asyncio.get_running_loop().call_later(60, cleanup_progress, job_id)
+                        break
+                else:
+                    # A brand-new job may not have registered yet; one still
+                    # missing after a few seconds is gone (server restart).
+                    missing += 1
+                    if missing > 6:
+                        gone = {"status": "error", "percentage": -1, "message": "This job is no longer running"}
+                        yield f"data: {json.dumps(gone)}\n\n"
                         break
                 now = time.monotonic()
                 if now - last_keepalive >= 15:
@@ -147,20 +146,8 @@ async def analyze_youtube(request: AnalysisRequest, user: dict = Depends(current
         logger.info(f"Analysis completed successfully")
         return result
     except Exception as e:
-        logger.error(f"Analysis error: {str(e)}", exc_info=True)
-        # Fallback: Return dummy data
-        dummy_result = AnalysisResult(
-            key="A Minor",
-            chords=[
-                Chord(start=2, end=4, chord="Am"),
-                Chord(start=4, end=8, chord="F"),
-                Chord(start=8, end=12, chord="C"),
-            ],
-            audio_path=None,
-            video_path=None,
-        )
-        logger.info(f"Returning fallback data")
-        return dummy_result
+        logger.error(f"Analysis error: {e}", exc_info=True)
+        raise HTTPException(status_code=502, detail=friendly_error(e))
 
 
 @router.post("/instrumental/start")
@@ -199,10 +186,11 @@ async def start_instrumental(request: AnalysisRequest, _user: dict = Depends(cur
 
 
 @router.post("/stems/start")
-async def start_stems(request: AnalysisRequest, _user: dict = Depends(current_user)) -> dict:
+async def start_stems(request: StemsRequest, _user: dict = Depends(current_user)) -> dict:
     """
     Start a full 6-stem split (vocals/drums/bass/guitar/piano/other) for an
-    already-analyzed song.
+    already-analyzed song. With `refresh`, stems from an older pipeline are
+    redone.
 
     Returns {"status": "completed", "stems": {...}} if stems already exist,
     otherwise {"job_id": ..., "status": "processing"} for tracking via the
@@ -213,7 +201,7 @@ async def start_stems(request: AnalysisRequest, _user: dict = Depends(current_us
         raise HTTPException(status_code=404, detail="Song has not been analyzed yet")
 
     stems = existing_stems(cached.audio_path)
-    if stems:
+    if stems and not (request.refresh and stems_outdated(cached.audio_path)):
         return {"status": "completed", "stems": stems}
 
     job_id = str(uuid.uuid4())
@@ -222,7 +210,7 @@ async def start_stems(request: AnalysisRequest, _user: dict = Depends(current_us
     async def run_split():
         progress = ProgressTracker(job_id)
         try:
-            await separate_stems(cached.audio_path, progress)
+            await separate_stems(cached.audio_path, progress, refresh=request.refresh)
         except Exception as e:
             logger.error(f"Stem split job {job_id} failed: {e}", exc_info=True)
 
@@ -262,6 +250,45 @@ async def start_guitar_split(request: AnalysisRequest, _user: dict = Depends(cur
     return {"job_id": job_id, "status": "processing"}
 
 
+@router.post("/notes/start")
+async def start_notes(request: AnalysisRequest, _user: dict = Depends(current_user)) -> dict:
+    """
+    Beta: write guitar tab for an already-analyzed song, splitting it into stems first if that hasn't been done.
+
+    Returns {"status": "completed", "notes": [...], "bars": [...],
+    "beats": [...]} if it has been done before,
+    otherwise {"job_id": ..., "status": "processing"} for tracking via the
+    existing /progress and /stream endpoints.
+    """
+    cached = get_cached_analysis(request.youtube_url)
+    if not cached or not cached.audio_path:
+        raise HTTPException(status_code=404, detail="Song has not been analyzed yet")
+    audio_path = cached.audio_path
+
+    stems = existing_stems(audio_path)
+    if stems and (tab := cached_tab(audio_path, stems)):
+        return {"status": "completed", **tab}
+
+    job_id = str(uuid.uuid4())
+    logger.info(f"Started notes job {job_id} for: {request.youtube_url}")
+
+    async def run_notes():
+        progress = ProgressTracker(job_id)
+        try:
+            found = existing_stems(audio_path) or await separate_stems(
+                audio_path, progress, finalize=False, band=(5, 85),
+            )
+            progress.update("analyzing", 90, "Finding the notes...")
+            await asyncio.to_thread(make_tab, audio_path, found, [c.start for c in cached.chords])
+            progress.complete("Notes ready")
+        except Exception as e:
+            logger.error(f"Notes job {job_id} failed: {e}", exc_info=True)
+            progress.error("Couldn't work out the notes for this song")
+
+    spawn(run_notes(), f"notes:{job_id}")
+    return {"job_id": job_id, "status": "processing"}
+
+
 @router.get("/audio/{file_path:path}")
 async def serve_audio(file_path: str):
     """
@@ -284,7 +311,7 @@ async def serve_audio(file_path: str):
 
         return FileResponse(
             full_path,
-            media_type="audio/mpeg",
+            media_type=mimetypes.guess_type(full_path.name)[0] or "audio/mpeg",
             headers={"Content-Disposition": "inline"}
         )
     except HTTPException:

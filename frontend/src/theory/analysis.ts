@@ -1,7 +1,8 @@
 // Music-theory insights derived from an analyzed song's key + chord timeline.
 // Pure functions of the API response, so they work for cached songs too.
 
-import { NOTE_NAMES, noteIndex } from "./notes";
+import { noteIndex } from "./notes";
+import { parseChord, rootOf } from "./chords";
 import type { NoteName } from "./notes";
 import type { ScaleType } from "./scales";
 import { PROGRESSIONS, isMinorQuality } from "./progressions";
@@ -26,18 +27,8 @@ export type DetectedProgression = {
 type Degree = { degree: number; minor: boolean };
 
 function parseKey(key: string): { root: NoteName; isMinor: boolean } | null {
-  const root = key.match(/^[A-G](#|b)?/)?.[0];
-  if (!root) return null;
-  return {
-    root: NOTE_NAMES[noteIndex(root)],
-    isMinor: /minor/i.test(key),
-  };
-}
-
-function parseChord(label: string): { rootIdx: number; minor: boolean } | null {
-  const m = label.match(/^([A-G][#b]?)(m?)/);
-  if (!m) return null;
-  return { rootIdx: noteIndex(m[1]), minor: m[2] === "m" };
+  const root = rootOf(key);
+  return root && { root, isMinor: /minor/i.test(key) };
 }
 
 /** Duration-weighted fraction of the song spent on each (degree, quality). */
@@ -262,10 +253,13 @@ export function detectProgression(
   // display the collapsed form but match built-ins against both
   const first = best[0];
   const last = best[best.length - 1];
+  const same = (a: Degree, b: Degree) => a.degree === b.degree && a.minor === b.minor;
   const collapsed =
-    best.length === 4 && first.degree === last.degree && first.minor === last.minor
-      ? best.slice(0, -1)
-      : null;
+    best.length === 4 && same(best[0], best[2]) && same(best[1], best[3])
+      ? best.slice(0, 2) // two chords back and forth
+      : best.length === 4 && same(first, last)
+        ? best.slice(0, -1)
+        : null;
   const display = collapsed ?? best;
 
   // compare against built-ins; dominant chords count as major triads (the

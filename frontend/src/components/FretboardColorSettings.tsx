@@ -1,20 +1,6 @@
 import { useRef, useEffect } from "react";
-
-export type FretboardColors = {
-  rootColor: string;
-  triadColor: string;
-  scaleColor: string;
-  pentatonicColor: string;
-};
-
-export const DEFAULT_FRETBOARD_COLORS: FretboardColors = {
-  rootColor: "#22c55e",
-  triadColor: "#ea580c",
-  scaleColor: "#6355e8",
-  pentatonicColor: "#0ea5e9",
-};
-
-const STORAGE_KEY = "fretboard-colors";
+import { DEFAULT_FRETBOARD_COLORS, saveFretboardColors } from "../theme/fretboardColors";
+import type { FretboardColors } from "../theme/fretboardColors";
 
 const PRESETS: { name: string; colors: FretboardColors }[] = [
   { name: "Default", colors: DEFAULT_FRETBOARD_COLORS },
@@ -46,18 +32,6 @@ const PRESETS: { name: string; colors: FretboardColors }[] = [
     },
   },
 ];
-
-export function loadFretboardColors(): FretboardColors {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (raw) return { ...DEFAULT_FRETBOARD_COLORS, ...JSON.parse(raw) };
-  } catch {}
-  return DEFAULT_FRETBOARD_COLORS;
-}
-
-export function saveFretboardColors(colors: FretboardColors) {
-  localStorage.setItem(STORAGE_KEY, JSON.stringify(colors));
-}
 
 type Props = {
   colors: FretboardColors;

@@ -7,13 +7,14 @@ import { useRoom, type TvCommand } from "../hooks/useRoom";
 import { useChordTracker } from "../hooks/useChordTracker";
 import Fretboard from "../components/Fretboard";
 import Visualizer from "../components/Visualizer";
-import { loadFretboardColors } from "../components/FretboardColorSettings";
+import { loadFretboardColors } from "../theme/fretboardColors";
 import {
   VISUALIZER_MODES,
   normalizeVizSettings,
   type VisualizerMode,
 } from "../components/visualizerModes";
 import { NOTE_NAMES, noteIndex, type NoteName } from "../theory/notes";
+import { parseChord, rootOf } from "../theory/chords";
 import {
   SCALE_TYPES,
   TRIAD_TYPES,
@@ -33,9 +34,6 @@ type Props = {
 const ALL_SCALES: ScaleType[] = [...SCALE_TYPES, ...TRIAD_TYPES];
 const UP_NEXT_COUNT = 3;
 const NOTICE_MS = 4500;
-
-const extractRoot = (chord: string | null): NoteName | null =>
-  (chord?.match(/^[A-G](#|b)?/)?.[0] as NoteName | undefined) ?? null;
 
 /** The visualizer look the owner tuned on this machine, minus the mode (the room owns that). */
 function loadLocalVizSettings() {
@@ -225,19 +223,19 @@ export default function TvScreen({ roomId, joinUrl, onEnd, onExit }: Props) {
 
   /* ---------------------------------------------------------- fretboard */
 
-  const songRoot = extractRoot(analysis?.key ?? now?.key ?? null);
+  const songRoot = rootOf(analysis?.key ?? now?.key ?? null);
   const songIsMinor = /minor/i.test(analysis?.key ?? now?.key ?? "");
   const roomScale: ScaleType = ALL_SCALES.includes(display?.scale_type as ScaleType)
     ? (display!.scale_type as ScaleType)
     : "Major Pentatonic";
-  const liveRoot = extractRoot(currentChord);
+  const liveMode = display?.fret_mode === "live";
+  const liveChord = useMemo(() => (liveMode ? parseChord(currentChord) : null), [liveMode, currentChord]);
 
   const { fretRoot, fretScale } = useMemo(() => {
-    if (display?.fret_mode === "live" && liveRoot) {
-      const minor = !!currentChord?.match(/m(?!aj)/i);
+    if (liveChord) {
       return {
-        fretRoot: liveRoot,
-        fretScale: minor
+        fretRoot: liveChord.root,
+        fretScale: liveChord.minor
           ? ((isTriadType(roomScale) ? "Minor Triad" : "Minor Pentatonic") as ScaleType)
           : roomScale,
       };
@@ -246,14 +244,15 @@ export default function TvScreen({ roomId, joinUrl, onEnd, onExit }: Props) {
       fretRoot: songRoot ?? ("A" as NoteName),
       fretScale: songRoot ? matchScaleToKeyQuality(roomScale, songIsMinor) : roomScale,
     };
-  }, [display?.fret_mode, liveRoot, currentChord, roomScale, songRoot, songIsMinor]);
+  }, [liveChord, roomScale, songRoot, songIsMinor]);
 
   const chordNotes = useMemo(() => {
     if (!display?.show_triads) return undefined;
+    if (liveChord) return liveChord.notes;
     const intervals = fretScale.toLowerCase().includes("minor") ? [0, 3, 7] : [0, 4, 7];
     const rootIdx = noteIndex(fretRoot);
     return intervals.map((i) => NOTE_NAMES[(rootIdx + i) % 12]);
-  }, [display?.show_triads, fretRoot, fretScale]);
+  }, [display?.show_triads, liveChord, fretRoot, fretScale]);
 
   const showChords = display?.show_chords ?? true;
   const showFretboard = (display?.show_fretboard ?? true) && !!now;

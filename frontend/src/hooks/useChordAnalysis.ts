@@ -1,114 +1,101 @@
-import { useRef, useState } from "react";
-import { api, APIError, type AnalysisDemoResponse } from "../services/api";
+import { useEffect, useRef, useState } from "react";
+import { api, apiErrorMessage, type AnalysisDemoResponse } from "../services/api";
+import { cleanYoutubeUrl } from "../services/youtubeUrl";
+import { followJob, type JobProgress } from "../services/jobs";
 
 export function useChordAnalysis(onComplete?: () => void) {
   const [analysisData, setAnalysisData] = useState<AnalysisDemoResponse | null>(null);
   // URL whose analysis is currently loaded (as opposed to whatever is typed in the input)
   const [loadedUrl, setLoadedUrl] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [progress, setProgress] = useState<JobProgress | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const key = analysisData?.key ?? null;
-  const eventSourceRef = useRef<EventSource | null>(null);
-  // Tracks the active job ID — callbacks from older jobs check this and bail if stale
-  const activeJobIdRef = useRef<string | null>(null);
+  // Every load gets a ticket; anything still running for an older one is stale.
+  const ticketRef = useRef(0);
+  const stopRef = useRef<(() => void) | null>(null);
+  useEffect(() => () => stopRef.current?.(), []);
 
-  function _closeExisting() {
-    eventSourceRef.current?.close();
-    eventSourceRef.current = null;
-    activeJobIdRef.current = null;
-  }
-
-  function _trackJob(job_id: string, youtubeUrl: string, afterComplete?: () => void, retries = 5) {
-    // Bail immediately if this job was superseded before we even started
-    if (activeJobIdRef.current !== job_id) return;
-
-    const es = api.analysis.streamProgress(job_id);
-    eventSourceRef.current = es;
-
-    es.onmessage = async (event) => {
-      // Discard if a newer job has taken over
-      if (activeJobIdRef.current !== job_id) { es.close(); return; }
-
-      const data = JSON.parse(event.data);
-
-      if (data.status === "completed") {
-        try {
-          const result = await api.analysis.analyze(youtubeUrl);
-          if (activeJobIdRef.current !== job_id) return; // superseded during fetch
-          setAnalysisData(result);
-          setLoadedUrl(youtubeUrl);
-        } catch (err) {
-          if (activeJobIdRef.current !== job_id) return;
-          setError(err instanceof APIError ? err.message : "Failed");
-        }
-
-        es.close();
-        activeJobIdRef.current = null;
-        setLoading(false);
-        afterComplete?.();
-        onComplete?.();
-      }
-    };
-
-    es.onerror = () => {
-      es.close();
-      if (activeJobIdRef.current !== job_id) return; // superseded, drop it
-
-      if (retries > 0) {
-        setTimeout(() => {
-          if (activeJobIdRef.current === job_id) {
-            _trackJob(job_id, youtubeUrl, afterComplete, retries - 1);
-          }
-        }, 3000);
-      } else {
-        setError("Connection lost");
-        setLoading(false);
-        afterComplete?.();
-      }
-    };
-  }
-
-  async function analyze(url: string) {
-    _closeExisting();
+  function begin() {
+    stopRef.current?.();
+    stopRef.current = null;
     setLoading(true);
+    setProgress(null);
     setError(null);
-
-    try {
-      const { job_id } = await api.analysis.startAnalysis(url);
-      activeJobIdRef.current = job_id;
-      _trackJob(job_id, url);
-    } catch (err) {
-      setError(err instanceof APIError ? err.message : "Failed");
-      setLoading(false);
-    }
+    return ++ticketRef.current;
   }
 
-  // For saved songs that are already cached — skip SSE, just fetch the result directly
-  async function loadCached(url: string) {
-    _closeExisting();
-    setLoading(true);
-    setError(null);
+  function finish(message: string | null) {
+    setError(message);
+    setProgress(null);
+    setLoading(false);
+  }
 
+  /** Fetch a stored analysis and make it the loaded song. */
+  async function load(url: string, ticket: number) {
     try {
       const result = await api.analysis.analyze(url);
+      if (ticketRef.current !== ticket) return;
       setAnalysisData(result);
       setLoadedUrl(url);
+      finish(null);
     } catch (err) {
-      setError(err instanceof APIError ? err.message : "Failed");
-    } finally {
-      setLoading(false);
-      onComplete?.();
+      if (ticketRef.current === ticket) finish(apiErrorMessage(err));
+    }
+    onComplete?.();
+  }
+
+  function track(jobId: string, url: string, ticket: number, afterSettled?: () => void) {
+    // Not gated on the ticket: the caller's own state (e.g. "reanalyzing")
+    // has to be cleared even if another song was picked meanwhile.
+    stopRef.current = followJob(jobId, {
+      onProgress: (p) => ticketRef.current === ticket && setProgress(p),
+      onDone: () => {
+        afterSettled?.();
+        if (ticketRef.current === ticket) void load(url, ticket);
+      },
+      onError: (message) => {
+        afterSettled?.();
+        if (ticketRef.current === ticket) finish(message);
+      },
+    });
+  }
+
+  async function analyze(input: string) {
+    // The server stores the clean link, so that's the one to remember
+    const url = cleanYoutubeUrl(input) ?? input.trim();
+    const ticket = begin();
+    try {
+      const { job_id } = await api.analysis.startAnalysis(url);
+      if (ticketRef.current === ticket) track(job_id, url, ticket);
+    } catch (err) {
+      if (ticketRef.current === ticket) finish(apiErrorMessage(err));
     }
   }
 
-  async function analyzeWithJobId(job_id: string, youtubeUrl: string, afterComplete?: () => void) {
-    _closeExisting();
-    setLoading(true);
-    setError(null);
-    activeJobIdRef.current = job_id;
-    _trackJob(job_id, youtubeUrl, afterComplete);
+  // For saved songs that are already cached — skip the job, just fetch the result
+  async function loadCached(url: string) {
+    await load(url, begin());
   }
 
-  return { analysisData, loadedUrl, loading, error, analyze, loadCached, analyzeWithJobId, key };
+  function analyzeWithJobId(jobId: string, url: string, afterSettled?: () => void) {
+    const ticket = begin();
+    track(jobId, url, ticket, afterSettled);
+    // Superseded before it finished: the stream is closed, so settle now.
+    const stop = stopRef.current;
+    stopRef.current = () => {
+      stop?.();
+      afterSettled?.();
+    };
+  }
+
+  /** Re-read the loaded song after its chords changed on the server. */
+  async function reload() {
+    if (!loadedUrl) return;
+    const ticket = ticketRef.current;
+    const result = await api.analysis.analyze(loadedUrl).catch(() => null);
+    if (result && ticketRef.current === ticket) setAnalysisData(result);
+  }
+
+  return { analysisData, loadedUrl, loading, progress, error, analyze, loadCached, analyzeWithJobId, reload };
 }

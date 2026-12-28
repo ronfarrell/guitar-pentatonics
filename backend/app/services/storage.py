@@ -50,6 +50,11 @@ def init_db():
     if "instrumental_path" not in columns:
         logger.info("[DB] Adding instrumental_path column to existing table...")
         cursor.execute("ALTER TABLE analyses ADD COLUMN instrumental_path TEXT")
+    if "bpm" not in columns:
+        cursor.execute("ALTER TABLE analyses ADD COLUMN bpm REAL")
+    if "analysis_version" not in columns:
+        logger.info("[DB] Adding analysis_version column to existing table...")
+        cursor.execute("ALTER TABLE analyses ADD COLUMN analysis_version INTEGER NOT NULL DEFAULT 1")
 
     cursor.execute("""
         CREATE TABLE IF NOT EXISTS playlists (
@@ -119,6 +124,16 @@ def init_db():
         )
     """)
 
+    # What each automatic tidy-up of the playlists added, so it can be undone.
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS playlist_tidy_runs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            changes TEXT NOT NULL,  -- JSON: moves [url_hash, playlist], created
+            created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        )
+    """)
+
     # Playlists predate users; rows left NULL are claimed by the first account.
     cursor.execute("PRAGMA table_info(playlists)")
     if "user_id" not in [col[1] for col in cursor.fetchall()]:
@@ -148,7 +163,7 @@ def get_cached_analysis(youtube_url: str) -> AnalysisResult | None:
 
     cursor.execute(
         """
-        SELECT key, video_title, chords, audio_path, video_path, instrumental_path
+        SELECT key, video_title, chords, audio_path, video_path, bpm
         FROM analyses
         WHERE url_hash = ?
         """,
@@ -164,41 +179,38 @@ def get_cached_analysis(youtube_url: str) -> AnalysisResult | None:
 
     logger.info("[DB] Cache hit!")
 
-    key, video_title, chords_json, audio_path, video_path, instrumental_path = row
-
-    logger.warning(f"[DB] Cached video title: {video_title}")
-    logger.warning(f"[DB] Cached audio path: {audio_path}")
-    logger.warning(f"[DB] Cached video path: {video_path}")
+    key, video_title, chords_json, audio_path, video_path, bpm = row
 
     from app.models.analysis import Chord
     chords = [Chord(**chord) for chord in json.loads(chords_json)]
 
-    from app.services.separation import existing_stems
+    from app.services.separation import existing_instrumental, existing_stems, stems_outdated
 
     result = AnalysisResult(
         key=key,
         chords=chords,
         audio_path=audio_path,
         video_path=video_path,
-        instrumental_path=instrumental_path,
+        # Looked up on disk, like the stems: the files are the truth
+        instrumental_path=existing_instrumental(audio_path),
         stems=existing_stems(audio_path),
+        stems_outdated=stems_outdated(audio_path),
+        video_title=video_title,
+        bpm=bpm,
     )
-
-    # attach title if your model supports it
-    if hasattr(result, "video_title"):
-        result.video_title = video_title
 
     logger.info(f"[DB] Cached chords count: {len(chords)}")
 
     return result
 
-def save_analysis(youtube_url: str, result: AnalysisResult) -> int:
+def save_analysis(youtube_url: str, result: AnalysisResult, version: int = 1) -> int:
     """
     Save analysis result to database with YouTube URL as unique key
     
     Args:
         youtube_url: Original YouTube URL
         result: AnalysisResult object
+        version: which generation of the detector produced it
         
     Returns:
         Database ID of saved record
@@ -225,9 +237,9 @@ def save_analysis(youtube_url: str, result: AnalysisResult) -> int:
 
         logger.info(f"[DB] Inserting analysis record...")
         cursor.execute("""
-            INSERT INTO analyses (youtube_url, url_hash, key, chords, audio_path, video_path, instrumental_path, video_title)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-        """, (youtube_url, url_hash, result.key, chords_json, result.audio_path, result.video_path, result.instrumental_path, result.video_title  ))
+            INSERT INTO analyses (youtube_url, url_hash, key, chords, audio_path, video_path, instrumental_path, video_title, bpm, analysis_version)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (youtube_url, url_hash, result.key, chords_json, result.audio_path, result.video_path, result.instrumental_path, result.video_title, result.bpm, version))
         
         logger.info(f"[DB] Insert successful")
         record_id = cursor.lastrowid
@@ -235,9 +247,11 @@ def save_analysis(youtube_url: str, result: AnalysisResult) -> int:
         # URL already exists, update it
         logger.info(f"[DB] URL exists, updating...")
         cursor.execute("""
-            UPDATE analyses SET key = ?, chords = ?, audio_path = ?, video_path = ?, instrumental_path = ?
+            UPDATE analyses SET key = ?, chords = ?, audio_path = ?, video_path = ?, instrumental_path = ?,
+                video_title = COALESCE(?, video_title), bpm = ?, analysis_version = ?
             WHERE url_hash = ?
-        """, (result.key, chords_json, result.audio_path, result.video_path, result.instrumental_path, url_hash))
+        """, (result.key, chords_json, result.audio_path, result.video_path, result.instrumental_path,
+              result.video_title, result.bpm, version, url_hash))
         
         logger.info(f"[DB] Update successful")
         record_id = cursor.lastrowid
@@ -343,7 +357,7 @@ def remove_from_library(user_id: int, song_id: int) -> tuple[bool, str | None, s
         "DELETE FROM user_songs WHERE user_id = ? AND url_hash = ?", (user_id, url_hash)
     )
     # Deleting a song is permanent, so drop it from any of the user's playlists.
-    # (Reanalyze deliberately does not do this — see clear_cache_for_reanalyze.)
+    # (Reanalyze updates the row in place and leaves playlists alone.)
     cursor.execute(
         """
         DELETE FROM playlist_songs
@@ -363,32 +377,48 @@ def remove_from_library(user_id: int, song_id: int) -> tuple[bool, str | None, s
     return True, audio_path, video_path
 
 
-def clear_cache_for_reanalyze(song_id: int) -> tuple[str | None, str | None]:
-    """Delete only the DB record for a song and return (youtube_url, video_title) so the caller can restart analysis.
-
-    Playlist membership is intentionally left alone: it hangs off url_hash,
-    which the reinserted row reuses, so the song stays in its playlist.
-    """
+def get_song_source(song_id: int) -> tuple[str | None, str | None]:
+    """(youtube_url, video_title) of a song, or (None, None)."""
     init_db()
     conn = _get_db_connection()
-    cursor = conn.cursor()
+    row = conn.execute(
+        "SELECT youtube_url, video_title FROM analyses WHERE id = ?", (song_id,)
+    ).fetchone()
+    conn.close()
+    return row or (None, None)
 
-    cursor.execute("SELECT youtube_url, video_title FROM analyses WHERE id = ?", (song_id,))
-    row = cursor.fetchone()
 
-    if not row:
-        conn.close()
-        return None, None
-
-    youtube_url, video_title = row
-    cursor.execute("DELETE FROM analyses WHERE id = ?", (song_id,))
+def update_chords(song_id: int, analysis: dict, version: int) -> None:
+    """Store freshly detected key/chords/tempo, leaving the rest of the row alone."""
+    conn = _get_db_connection()
+    conn.execute(
+        "UPDATE analyses SET key = ?, chords = ?, bpm = ?, analysis_version = ? WHERE id = ?",
+        (analysis["key"], json.dumps([c.model_dump() for c in analysis["chords"]]),
+         analysis["bpm"], version, song_id),
+    )
     conn.close()
 
-    return youtube_url, video_title
+
+def outdated_songs(user_id: int, version: int) -> list[tuple[int, str, str]]:
+    """(id, audio_path, title) of library songs analyzed by an older detector."""
+    init_db()
+    conn = _get_db_connection()
+    rows = conn.execute(
+        """
+        SELECT a.id, a.audio_path, COALESCE(a.video_title, 'Untitled')
+        FROM analyses a
+        JOIN user_songs us ON us.url_hash = a.url_hash
+        WHERE us.user_id = ? AND a.analysis_version < ? AND a.audio_path IS NOT NULL
+        ORDER BY us.added_at, a.id
+        """,
+        (user_id, version),
+    ).fetchall()
+    conn.close()
+    return rows
 
 
-def list_library(user_id: int, limit: int = 100):
-    """List the analyses in one user's library"""
+def list_library(user_id: int):
+    """List the analyses in one user's library, oldest first"""
     init_db()
 
     conn = _get_db_connection()
@@ -396,14 +426,13 @@ def list_library(user_id: int, limit: int = 100):
 
     cursor.execute(
         """
-        SELECT a.id, a.youtube_url, a.url_hash, a.key, a.video_title
+        SELECT a.id, a.youtube_url, a.url_hash, a.key, a.video_title, a.analysis_version
         FROM analyses a
         JOIN user_songs us ON us.url_hash = a.url_hash
         WHERE us.user_id = ?
         ORDER BY us.added_at, a.id
-        LIMIT ?
         """,
-        (user_id, limit),
+        (user_id,),
     )
     rows = cursor.fetchall()
     conn.close()

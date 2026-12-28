@@ -9,7 +9,13 @@
  * Routing an element into Web Audio is one-way — createMediaElementSource()
  * can only be called once per element and permanently re-routes that element's
  * output through the graph. So the graph stays dormant until something asks
- * for the analyser: with the visualizer off, the audio path is untouched.
+ * for it: with the visualizer and the stem player off, the audio path is
+ * untouched.
+ *
+ * The stem player needs the graph for a second reason. Elements playing into
+ * one AudioContext run on one clock and stay in step with each other; left to
+ * themselves, or silenced through their own volume, they wander apart by tens
+ * of milliseconds. So stems are mixed with the gain nodes here.
  *
  * Element volume/muted still apply ahead of the tap (Chromium and Firefox both
  * do this), so the media bar's volume and the mixer's per-stem mutes keep
@@ -28,6 +34,7 @@ const registered = new Set<HTMLMediaElement>();
 // createMediaElementSource() on the same element throws, and StrictMode
 // re-runs every effect, so registrations have to be repeatable.
 const sources = new WeakMap<HTMLMediaElement, MediaElementAudioSourceNode>();
+const gains = new WeakMap<HTMLMediaElement, GainNode>();
 
 function connect(el: HTMLMediaElement) {
   if (!ctx || !analyser) return;
@@ -43,7 +50,25 @@ function connect(el: HTMLMediaElement) {
     }
   }
   // Reconnecting an existing pair is a no-op, so this is safe to repeat.
-  source.connect(analyser);
+  let gain = gains.get(el);
+  if (!gain) {
+    gain = ctx.createGain();
+    gains.set(el, gain);
+  }
+  source.connect(gain).connect(analyser);
+}
+
+/**
+ * Set how loud a registered element is in the mix (0 to 1), on top of its own
+ * volume. False if the graph isn't handling it, leaving the caller to use the
+ * element's volume instead.
+ */
+export function setMediaGain(el: HTMLMediaElement, level: number): boolean {
+  const gain = gains.get(el);
+  if (!ctx || !gain) return false;
+  // A short glide: jumping straight there clicks
+  gain.gain.setTargetAtTime(level, ctx.currentTime, 0.015);
+  return true;
 }
 
 /**
@@ -57,6 +82,7 @@ export function registerMedia(el: HTMLMediaElement): () => void {
     registered.delete(el);
     try {
       sources.get(el)?.disconnect();
+      gains.get(el)?.disconnect();
     } catch {
       /* already torn down */
     }

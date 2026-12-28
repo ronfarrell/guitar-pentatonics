@@ -20,4 +20,8 @@ pytest
 
 torch
 torchaudio
+# Runs the small models behind the guitar tab (beta) and the playlist tidy-up
+onnxruntime
+# Splits song titles into words for the tidy-up's text model
+tokenizers>=1.0
 demucs

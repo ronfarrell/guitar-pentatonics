@@ -1,6 +1,6 @@
 import { useRef, useEffect, useState } from "react";
 import type { RefObject } from "react";
-import type { MediaControls } from "../hooks/useMediaControls";
+import { SONG_SPEEDS, type MediaControls } from "../hooks/useMediaControls";
 import type { StemPlayer, StemName } from "../hooks/useStemPlayer";
 import type { PlaybackQueue } from "../hooks/usePlaybackQueue";
 
@@ -10,11 +10,29 @@ const STEM_LABELS: Record<string, string> = {
 };
 const stemLabel = (name: StemName) => STEM_LABELS[name] ?? name;
 
+// Drawn rather than ⏮/⏸/🔊 characters, which depend on the device's emoji font
+const ICONS = {
+  prev: "M6 5h2v14H6zM20 5v14L9 12z",
+  next: "M16 5h2v14h-2zM4 5v14l11-7z",
+  play: "M7 4.5v15L19.5 12z",
+  pause: "M6 5h4v14H6zM14 5h4v14h-4z",
+  restart: "M12 5V1.5L7 6l5 4.5V7a5.5 5.5 0 1 1-5.5 5.5h-2A7.5 7.5 0 1 0 12 5z",
+  volume: "M4 9v6h4l5 4V5L8 9zm11.5 3a4.5 4.5 0 0 0-2.5-4v8a4.5 4.5 0 0 0 2.5-4z",
+  muted: "M4 9v6h4l5 4V5L8 9zM15.5 9.4l1.1-1.1L19 10.7l2.4-2.4 1.1 1.1L20.1 12l2.4 2.6-1.1 1.1L19 13.3l-2.4 2.4-1.1-1.1L17.9 12z",
+};
+
+const Icon = ({ name }: { name: keyof typeof ICONS }) => (
+  <svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden>
+    <path d={ICONS[name]} />
+  </svg>
+);
+
 type Props = MediaControls & {
   videoRef: RefObject<HTMLVideoElement | null>;
   videoSrc: string | null;
   title?: string | null;
   videoKey?: string | null;
+  bpm?: number | null;
   stemPlayer: StemPlayer;
   queue?: PlaybackQueue;
 };
@@ -31,9 +49,12 @@ export default function MediaBar({
   seek,
   setVolumeLevel,
   toggleRepeat,
+  speed,
+  setSpeed,
   formatTime,
   title,
   videoKey,
+  bpm,
   stemPlayer,
   queue,
 }: Props) {
@@ -84,7 +105,7 @@ export default function MediaBar({
   return (
     <div className="media-bar">
       <button className="media-icon-btn" onClick={restart} aria-label="Restart" title="Restart">
-        ↩
+        <Icon name="restart" />
       </button>
 
       <button
@@ -130,7 +151,7 @@ export default function MediaBar({
         aria-label={stemPlayer.vocalsOff ? "Vocals off" : "Vocals on"}
         title={
           stemPlayer.error
-            ? `Backing track failed: ${stemPlayer.error}`
+            ? `Separation failed: ${stemPlayer.error}`
             : stemPlayer.vocalsBusy
               ? `Removing vocals... ${stemPlayer.vocalsProgress}%`
               : stemPlayer.vocalsOff
@@ -205,17 +226,65 @@ export default function MediaBar({
               </div>
             ) : (
               <div className="stem-panel-body">
-                {stemPlayer.mixerStems.map((name) => (
-                  <label key={name} className={`stem-row${stemPlayer.mixActive ? "" : " stem-row--inactive"}`}>
-                    <span className="stem-row-name">{stemLabel(name)}</span>
-                    <input
-                      type="checkbox"
-                      checked={stemPlayer.mix[name] ?? true}
-                      disabled={!stemPlayer.mixActive}
-                      onChange={(e) => stemPlayer.setStemAudible(name, e.target.checked)}
-                    />
-                  </label>
-                ))}
+                {stemPlayer.mixerStems.map((name) => {
+                  const { level, muted } = stemPlayer.channel(name);
+                  const soloed = stemPlayer.mix.solo.includes(name);
+                  const silent = !stemPlayer.mixActive || !stemPlayer.isAudible(name);
+                  const label = stemLabel(name);
+                  return (
+                    <div key={name} className={`stem-row${silent ? " stem-row--silent" : ""}`}>
+                      <span className="stem-row-name">{label}</span>
+                      <input
+                        type="range"
+                        min={0}
+                        max={1}
+                        step={0.01}
+                        value={level}
+                        disabled={!stemPlayer.mixActive}
+                        onChange={(e) => stemPlayer.setStemLevel(name, Number(e.target.value))}
+                        aria-label={`${label} volume`}
+                      />
+                      <button
+                        className={`stem-row-btn${muted ? " stem-row-btn--mute" : ""}`}
+                        disabled={!stemPlayer.mixActive}
+                        onClick={() => stemPlayer.toggleMute(name)}
+                        aria-pressed={muted}
+                        aria-label={`Mute ${label}`}
+                        title="Mute"
+                      >
+                        M
+                      </button>
+                      <button
+                        className={`stem-row-btn${soloed ? " stem-row-btn--solo" : ""}`}
+                        disabled={!stemPlayer.mixActive}
+                        onClick={() => stemPlayer.toggleSolo(name)}
+                        aria-pressed={soloed}
+                        aria-label={`Solo ${label}`}
+                        title="Solo: hear only the soloed stems"
+                      >
+                        S
+                      </button>
+                    </div>
+                  );
+                })}
+                {stemPlayer.mixActive && (
+                  <button className="stem-reset-btn" onClick={stemPlayer.resetMix}>
+                    Reset mix
+                  </button>
+                )}
+
+                {stemPlayer.stemsOutdated && (
+                  <button
+                    className="stem-generate-btn"
+                    onClick={stemPlayer.generateStems}
+                    disabled={stemPlayer.stemsBusy}
+                    title="These stems were made by an older version. Splitting again gives cleaner, lossless ones."
+                  >
+                    {stemPlayer.stemsBusy
+                      ? `Splitting stems... ${stemPlayer.stemsProgress}%`
+                      : "Upgrade stem quality"}
+                  </button>
+                )}
 
                 <div className="stem-beta">
                   {!stemPlayer.guitarSplitAvailable ? (
@@ -252,12 +321,12 @@ export default function MediaBar({
           aria-label="Previous track"
           title="Previous track"
         >
-          ⏮
+          <Icon name="prev" />
         </button>
       )}
 
       <button className="media-play-btn" onClick={togglePlay} aria-label={playing ? "Pause" : "Play"}>
-        {playing ? "⏸" : "▶"}
+        <Icon name={playing ? "pause" : "play"} />
       </button>
 
       {showTrackNav && (
@@ -268,7 +337,7 @@ export default function MediaBar({
           aria-label="Next track"
           title="Next track"
         >
-          ⏭
+          <Icon name="next" />
         </button>
       )}
 
@@ -392,8 +461,24 @@ export default function MediaBar({
 
       <span className="media-time">{formatTime(duration)}</span>
 
+      <select
+        className={`media-speed${speed !== 1 ? " media-speed--changed" : ""}`}
+        value={speed}
+        onChange={(e) => {
+          setSpeed(Number(e.target.value));
+          // Give the keyboard back to the player shortcuts
+          e.target.blur();
+        }}
+        aria-label="Playback speed"
+        title="Playback speed: slow a song down to practice it, the pitch stays the same"
+      >
+        {SONG_SPEEDS.map((s) => (
+          <option key={s} value={s}>{s}×</option>
+        ))}
+      </select>
+
       <div className="media-volume">
-        <span className="media-vol-icon">{volume === 0 ? "🔇" : "🔊"}</span>
+        <span className="media-vol-icon"><Icon name={volume === 0 ? "muted" : "volume"} /></span>
         <input
           className="media-vol-slider"
           type="range"
@@ -438,7 +523,12 @@ export default function MediaBar({
               </span>
             </div>
           )}
-          {videoKey && <span className="media-key">{videoKey}</span>}
+          {videoKey && (
+            <span className="media-key">
+              {videoKey}
+              {bpm ? ` · ${Math.round(bpm * speed)} BPM` : ""}
+            </span>
+          )}
         </div>
       )}
     </div>
